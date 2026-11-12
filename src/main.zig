@@ -332,7 +332,7 @@ pub fn main(init: std.process.Init) !u8 {
     const can_propose = ask.widget or hooks != null;
     const command_line = if (has_piped and hooks != null) hooks.?.commandLine(arena, io) else null;
 
-    var client: chat.Client = try .init(arena, init.gpa, io, env, config.base_url, api_key);
+    var client: chat.Client = try .init(arena, init.gpa, io, config.base_url, api_key);
     defer client.deinit();
 
     var tty = tty_mod.Tty.open() catch {

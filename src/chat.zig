@@ -369,19 +369,20 @@ pub const Client = struct {
         arena: Allocator,
         gpa: Allocator,
         io: Io,
-        env: *const std.process.Environ.Map,
         base_url: []const u8,
         api_key: []const u8,
     ) !Client {
-        var client: Client = .{
+        const client: Client = .{
             .gpa = gpa,
             .io = io,
             .http = .{ .allocator = gpa, .io = io },
             .url = try std.fmt.allocPrint(arena, "{s}/chat/completions", .{base_url}),
             .authorization = try std.fmt.allocPrint(arena, "Bearer {s}", .{api_key}),
         };
-        // Honour http_proxy and https_proxy.
-        client.http.initDefaultProxies(arena, env) catch {};
+        // The proxy variables (https_proxy and the like) are left alone on
+        // purpose. With an HTTP proxy, std.http.Client in Zig 0.17 opens a
+        // CONNECT tunnel and then sends the request through it without TLS.
+        // That would put the API key on the wire in plain text.
         return client;
     }
 

@@ -179,7 +179,9 @@ place.
 * If the terminal gets narrower while sual is open, sual assumes the
   terminal rewraps its lines. A terminal that does not, such as xterm, may
   leave a line behind.
-* Zig's HTTP client reads `https_proxy`, but not `no_proxy`.
+* HTTP proxies are not supported. sual ignores `https_proxy` and connects
+  to Groq directly. Zig 0.17's HTTP client does not start TLS inside a
+  proxy tunnel, so using the proxy would send the API key in plain text.
 
 ## Development
 
