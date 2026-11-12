@@ -514,7 +514,9 @@ pub fn describeHttpError(arena: Allocator, status: std.http.Status, body: []cons
         break :blk parsed.@"error" orelse .{};
     };
     const code = detail.code orelse "";
-    const message = if (detail.message.len > 0) detail.message else status.phrase() orelse "no details";
+    const raw_message = if (detail.message.len > 0) detail.message else status.phrase() orelse "no details";
+    // The message is followed by more text, so drop its own final period.
+    const message = std.mem.trimEnd(u8, raw_message, ". ");
     const n = @backingInt(status);
 
     if (n == 401 or n == 403) {
@@ -705,9 +707,9 @@ test "http errors are described" {
     const limit = try describeHttpError(arena, .too_many_requests, "{\"error\":{\"message\":\"slow down\"}}");
     try testing.expect(std.mem.startsWith(u8, limit, "rate limit reached (429): slow down"));
     const model = try describeHttpError(arena, .not_found,
-        \\{"error":{"message":"The model `x` does not exist","code":"model_not_found"}}
+        \\{"error":{"message":"The model `x` does not exist.","code":"model_not_found"}}
     );
-    try testing.expect(std.mem.startsWith(u8, model, "the model was not found (404)"));
+    try testing.expectEqualStrings("the model was not found (404): The model `x` does not exist. Check `model` in the config", model);
     const other = try describeHttpError(arena, .internal_server_error, "<html>oops</html>");
     try testing.expectEqualStrings("the server answered 500: Internal Server Error", other);
 }
