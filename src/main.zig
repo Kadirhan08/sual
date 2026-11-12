@@ -1,0 +1,438 @@
+//! sual: quick LLM help for terminal work.
+//!
+//! sual is a helper, not an agent. The model can only propose commands.
+//! The user picks one, and it lands on the user's own prompt line.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const linux = std.os.linux;
+const posix = std.posix;
+const build_options = @import("build_options");
+
+const chat = @import("chat.zig");
+const config_mod = @import("config.zig");
+const prompt = @import("prompt.zig");
+const session_mod = @import("session.zig");
+const text = @import("text.zig");
+const trim = @import("trim.zig");
+const tty_mod = @import("tty.zig");
+const ui_mod = @import("ui.zig");
+
+const init_bash = @embedFile("init.bash");
+
+/// Set by the shell integration. They tell sual that a chosen command can
+/// be placed on the prompt line of the shell with this process ID.
+const shell_pid_env = "SUAL_SHELL_PID";
+const state_dir_env = "SUAL_STATE_DIR";
+
+const usage =
+    \\sual - quick LLM help for terminal work
+    \\
+    \\Usage:
+    \\  sual [question]            ask a question
+    \\  command | sual [question]  ask about the output of a command
+    \\  sual init bash             print the bash integration
+    \\  sual --help
+    \\  sual --version
+    \\
+    \\Set up the key binding (Ctrl+G) and proposed commands with this line
+    \\in ~/.bashrc:
+    \\
+    \\  eval "$(sual init bash)"
+    \\
+    \\The API key is read from GROQ_API_KEY, or from `api_key = ...` in
+    \\~/.config/sual/config. The environment variable wins.
+    \\
+;
+
+/// Give the terminal back before a panic message is printed.
+pub const panic = std.debug.FullPanic(panicHandler);
+
+fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    tty_mod.restoreForPanic();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
+const Command = union(enum) {
+    help,
+    version,
+    init_bash,
+    ask: Ask,
+
+    const Ask = struct {
+        question: []const u8,
+        /// Called from the key binding. The chosen command goes to stdout.
+        widget: bool,
+    };
+};
+
+const ArgError = error{ UnknownOption, UnsupportedShell } || Allocator.Error;
+
+/// `args` does not include the program name.
+fn parseArgs(arena: Allocator, args: []const []const u8, bad: *[]const u8) ArgError!Command {
+    var widget = false;
+    var words: std.ArrayList([]const u8) = .empty;
+    var options_done = false;
+
+    for (args) |arg| {
+        if (!options_done and arg.len > 1 and arg[0] == '-') {
+            if (std.mem.eql(u8, arg, "--")) {
+                options_done = true;
+            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                return .help;
+            } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
+                return .version;
+            } else if (std.mem.eql(u8, arg, "--widget")) {
+                widget = true;
+            } else {
+                bad.* = arg;
+                return error.UnknownOption;
+            }
+            continue;
+        }
+        try words.append(arena, arg);
+    }
+
+    if (!options_done and !widget and words.items.len >= 1 and std.mem.eql(u8, words.items[0], "init")) {
+        if (words.items.len == 2 and std.mem.eql(u8, words.items[1], "bash")) return .init_bash;
+        if (words.items.len <= 2) {
+            bad.* = if (words.items.len == 2) words.items[1] else "";
+            return error.UnsupportedShell;
+        }
+    }
+
+    const question = try std.mem.join(arena, " ", words.items);
+    return .{ .ask = .{ .question = std.mem.trim(u8, question, " \t\r\n"), .widget = widget } };
+}
+
+fn writeFd(fd: posix.fd_t, bytes: []const u8) void {
+    var rest = bytes;
+    while (rest.len > 0) {
+        const rc = linux.write(fd, rest.ptr, rest.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => rest = rest[rc..],
+            .INTR, .AGAIN => continue,
+            else => return,
+        }
+    }
+}
+
+fn out(bytes: []const u8) void {
+    writeFd(1, bytes);
+}
+
+fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) u8 {
+    const message = std.fmt.allocPrint(arena, "sual: " ++ fmt ++ "\n", args) catch "sual: out of memory\n";
+    writeFd(2, message);
+    return 1;
+}
+
+fn isTty(fd: posix.fd_t) bool {
+    _ = posix.tcgetattr(fd) catch return false;
+    return true;
+}
+
+/// Loads the config file, then the environment on top of it.
+fn loadConfig(arena: Allocator, io: Io, env: *const std.process.Environ.Map, path: ?[]const u8) !config_mod.Config {
+    var config: config_mod.Config = .{};
+    if (path) |p| {
+        if (Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1024 * 1024))) |contents| {
+            var diag: config_mod.Diagnostic = .{};
+            config_mod.parse(arena, &config, contents, &diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidConfig => {
+                    _ = fail(arena, "{s}:{d}: {s}", .{ p, diag.line, diag.message });
+                    return error.Reported;
+                },
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                _ = fail(arena, "cannot read {s}: {s}", .{ p, @errorName(err) });
+                return error.Reported;
+            },
+        }
+    }
+    config_mod.applyEnv(&config, env);
+    return config;
+}
+
+/// Reads all of stdin through the trimmer. The text is copied into `arena`.
+fn readPiped(arena: Allocator, gpa: Allocator, keep: usize) !prompt.Piped {
+    var trimmer: trim.Trimmer = try .init(gpa, keep);
+    defer trimmer.deinit();
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const rc = linux.read(0, &buf, buf.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR, .AGAIN => continue,
+            else => break,
+        }
+        if (rc == 0) break;
+        try trimmer.feed(buf[0..rc]);
+    }
+    const result = try trimmer.finish();
+    defer gpa.free(result.text);
+    return .{ .text = try arena.dupe(u8, result.text), .total_lines = result.total_lines, .removed_lines = result.removed_lines };
+}
+
+/// Where the shell integration keeps its files for this shell.
+const Hooks = struct {
+    pending_path: [:0]const u8,
+    command_line_path: []const u8,
+
+    fn detect(arena: Allocator, env: *const std.process.Environ.Map) Allocator.Error!?Hooks {
+        const pid = env.get(shell_pid_env) orelse return null;
+        const dir = env.get(state_dir_env) orelse return null;
+        if (pid.len == 0 or dir.len == 0 or dir[0] != '/') return null;
+        for (pid) |c| {
+            if (!std.ascii.isDigit(c)) return null;
+        }
+        return .{
+            .pending_path = try std.fmt.allocPrintSentinel(arena, "{s}/pending.{s}", .{ dir, pid }, 0),
+            .command_line_path = try std.fmt.allocPrint(arena, "{s}/cmdline.{s}", .{ dir, pid }),
+        };
+    }
+
+    /// The command line that is running now, as the `PS0` hook recorded it.
+    fn commandLine(h: Hooks, arena: Allocator, io: Io) ?[]const u8 {
+        const raw = Io.Dir.cwd().readFileAlloc(io, h.command_line_path, arena, .limited(64 * 1024)) catch return null;
+        const line = stripHistoryNumber(raw);
+        // The record comes from `history 1`. With some history settings it
+        // can be an older line. The line that runs sual names sual.
+        if (std.mem.indexOf(u8, line, "sual") == null) return null;
+        return text.sanitize(arena, line, true) catch null;
+    }
+
+    /// Saves the chosen command for the `PROMPT_COMMAND` hook.
+    fn savePending(h: Hooks, command: []const u8) bool {
+        const rc = linux.open(h.pending_path, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        }, 0o600);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const fd: posix.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        writeFd(fd, command);
+        writeFd(fd, "\n");
+        return true;
+    }
+};
+
+/// `history 1` prints `  123  command` or `  123* command`.
+fn stripHistoryNumber(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    if (i == 0) return s;
+    s = s[i..];
+    if (s.len > 0 and s[0] == '*') s = s[1..];
+    return std.mem.trimStart(u8, s, " \t");
+}
+
+/// The answer goes to stdout as it streams. Used when there is no terminal.
+const PlainSink = struct {
+    printed: usize = 0,
+
+    fn sink(p: *PlainSink) chat.Sink {
+        return .{ .context = p, .onText = onText, .onProposal = onProposal };
+    }
+    fn onText(context: *anyopaque, visible: []const u8) void {
+        const p: *PlainSink = @ptrCast(@alignCast(context));
+        if (visible.len > p.printed) {
+            out(visible[p.printed..]);
+            p.printed = visible.len;
+        }
+    }
+    fn onProposal(_: *anyopaque, _: []const u8) void {}
+};
+
+fn runPlain(
+    arena: Allocator,
+    client: *chat.Client,
+    options: chat.RequestOptions,
+    first_message: []const u8,
+) !u8 {
+    const messages = [_]chat.Message{
+        .{ .role = .system, .content = prompt.system(false) },
+        .{ .role = .user, .content = first_message },
+    };
+    var body: Io.Writer.Allocating = .init(arena);
+    try chat.writeRequest(&body.writer, options, &messages);
+
+    var plain: PlainSink = .{};
+    var parser: chat.StreamParser = .{ .arena = arena, .sink = plain.sink() };
+    var failure: []const u8 = "the request failed";
+    client.stream(body.written(), &parser, &failure) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (plain.printed > 0) out("\n");
+            return fail(arena, "{s}", .{failure});
+        },
+    };
+    out("\n");
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const env = init.environ_map;
+
+    const argv = try init.minimal.args.toSlice(arena);
+    const args = try arena.alloc([]const u8, argv.len -| 1);
+    for (args, 0..) |*a, i| a.* = argv[i + 1];
+
+    var bad: []const u8 = "";
+    const command = parseArgs(arena, args, &bad) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownOption => return fail(arena, "unknown option `{s}`. Try `sual --help`", .{bad}),
+        error.UnsupportedShell => return fail(arena, "`sual init` supports only bash. Use `sual init bash`", .{}),
+    };
+
+    const ask = switch (command) {
+        .help => {
+            out(usage);
+            return 0;
+        },
+        .version => {
+            out("sual " ++ build_options.version ++ "\n");
+            return 0;
+        },
+        .init_bash => {
+            out(init_bash);
+            return 0;
+        },
+        .ask => |a| a,
+    };
+
+    const config_path = try config_mod.filePath(arena, env);
+    const config = loadConfig(arena, io, env, config_path) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => |e| return e,
+    };
+    const api_key = config.api_key orelse return fail(
+        arena,
+        "no API key. Set the {s} environment variable, or add `api_key = ...` to {s}",
+        .{ config_mod.api_key_env, config_path orelse "~/.config/sual/config" },
+    );
+
+    // Anything on stdin that is not a terminal is output to show the model.
+    const piped: ?prompt.Piped = if (isTty(0)) null else try readPiped(arena, init.gpa, config.pipe_lines);
+    const has_piped = piped != null and piped.?.text.len > 0;
+
+    // Proposals are shown only when a chosen command can be placed on the
+    // prompt line: from the key binding, or through the shell hooks.
+    const hooks = try Hooks.detect(arena, env);
+    const can_propose = ask.widget or hooks != null;
+    const command_line = if (has_piped and hooks != null) hooks.?.commandLine(arena, io) else null;
+
+    var client: chat.Client = try .init(arena, init.gpa, io, env, config.base_url, api_key);
+    defer client.deinit();
+
+    var tty = tty_mod.Tty.open() catch {
+        // No terminal: print the answer and leave.
+        if (ask.question.len == 0) return fail(arena, "no terminal to ask on. Pass the question as an argument", .{});
+        const first = try prompt.firstUserMessage(arena, ask.question, piped, command_line);
+        return runPlain(arena, &client, .{
+            .model = config.model,
+            .effort = config.thinking.effort(),
+            .with_tool = false,
+        }, first);
+    };
+    defer tty.close();
+
+    var session: session_mod.Session = try .init(arena, io, &client, .{
+        .model = config.model,
+        .effort = config.thinking.effort(),
+        .with_tool = can_propose,
+    });
+    session.piped = piped;
+    session.command_line = command_line;
+
+    tty.enterRaw() catch return fail(arena, "cannot use the terminal", .{});
+    var ui: ui_mod.Ui = .init(arena, init.gpa, &tty, &session, .{ .answer_lines = config.answer_lines });
+    defer ui.deinit();
+
+    const outcome = try ui.run(if (ask.question.len > 0) ask.question else null);
+    tty.restore();
+
+    switch (outcome) {
+        .quit => {},
+        .picked => |chosen| {
+            if (ask.widget) {
+                // The key binding puts stdout on the prompt line.
+                out(chosen);
+                out("\n");
+            } else if (hooks) |h| {
+                if (!h.savePending(chosen)) {
+                    return fail(arena, "cannot save the command to {s}", .{h.pending_path});
+                }
+            }
+        },
+    }
+    return 0;
+}
+
+test {
+    _ = chat;
+    _ = config_mod;
+    _ = prompt;
+    _ = session_mod;
+    _ = text;
+    _ = trim;
+    _ = tty_mod;
+    _ = ui_mod;
+}
+
+const testing = std.testing;
+
+fn parseTest(arena: Allocator, args: []const []const u8) !Command {
+    var bad: []const u8 = "";
+    return parseArgs(arena, args, &bad);
+}
+
+test "arguments" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(try parseTest(arena, &.{"--help"}) == .help);
+    try testing.expect(try parseTest(arena, &.{"-V"}) == .version);
+    try testing.expect(try parseTest(arena, &.{ "init", "bash" }) == .init_bash);
+    try testing.expectError(error.UnsupportedShell, parseTest(arena, &.{ "init", "zsh" }));
+    try testing.expectError(error.UnsupportedShell, parseTest(arena, &.{"init"}));
+    try testing.expectError(error.UnknownOption, parseTest(arena, &.{"--nope"}));
+
+    const plain = try parseTest(arena, &.{ "how", "do I", "exit vim" });
+    try testing.expectEqualStrings("how do I exit vim", plain.ask.question);
+    try testing.expect(!plain.ask.widget);
+
+    const none = try parseTest(arena, &.{});
+    try testing.expectEqualStrings("", none.ask.question);
+
+    // The key binding passes the prompt line after `--`, whatever it holds.
+    const widget = try parseTest(arena, &.{ "--widget", "--", "--help" });
+    try testing.expect(widget.ask.widget);
+    try testing.expectEqualStrings("--help", widget.ask.question);
+    const init_text = try parseTest(arena, &.{ "--widget", "--", "init bash" });
+    try testing.expectEqualStrings("init bash", init_text.ask.question);
+    const empty = try parseTest(arena, &.{ "--widget", "--", "" });
+    try testing.expectEqualStrings("", empty.ask.question);
+
+    // A longer question that starts with "init" is a question.
+    const long = try parseTest(arena, &.{ "init", "a", "git repo" });
+    try testing.expectEqualStrings("init a git repo", long.ask.question);
+}
+
+test "history number is stripped" {
+    try testing.expectEqualStrings("make 2>&1 | sual why", stripHistoryNumber("  501  make 2>&1 | sual why\n"));
+    try testing.expectEqualStrings("ls | sual", stripHistoryNumber("   12* ls | sual"));
+    try testing.expectEqualStrings("ls | sual", stripHistoryNumber("ls | sual"));
+    try testing.expectEqualStrings("", stripHistoryNumber(" \n"));
+}

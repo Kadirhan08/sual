@@ -1,1 +1,215 @@
 # sual
+
+Quick LLM help for terminal work, inside the terminal.
+
+You ask a question. sual shows a short answer and, when it helps, a few
+proposed commands. You pick one, and it lands on your prompt line as if you
+had typed it. You press Enter, and your own shell runs it.
+
+```
+$ ▌                                  press Ctrl+G
+? how do I find the largest files here
+Use du to list sizes, then sort them. The second one lists only files.
+> du -ah . | sort -rh | head -n 20
+  find . -type f -printf '%s %p\n' | sort -rn | head -n 20
+?
+enter: use command   up/down: select   type: follow up   esc: quit
+```
+
+After Enter, the answer is gone and the prompt holds the command:
+
+```
+$ du -ah . | sort -rh | head -n 20▌
+```
+
+## What it is, and what it is not
+
+* **A helper, not an agent.** The model never runs anything. It has one
+  tool, `propose_command`, and a proposal is only shown to you.
+* **You run the command.** sual puts the chosen command on your prompt line.
+  The real shell runs it, so history, `cd`, aliases, and environment
+  variables all work.
+* **No trace.** When the interaction ends, everything sual drew is erased.
+  The chosen command sits in your history like any other command.
+* **For quick questions.** The model is told to answer in a few lines, and
+  only the last few lines of the answer are shown. There is no view for
+  long answers.
+* **Nothing is saved.** A conversation lives for one call. You can ask
+  follow-ups inside that call. The next call starts from nothing.
+
+Linux and bash only. The model is Qwen 3.8 27B on Groq.
+
+## Install
+
+sual is written in Zig. It needs Zig 0.17.
+
+```bash
+zig build -Doptimize=ReleaseSafe
+```
+
+```bash
+install -m 755 zig-out/bin/sual ~/.local/bin/sual
+```
+
+Add this line to `~/.bashrc`:
+
+```bash
+eval "$(sual init bash)"
+```
+
+The line sets up the Ctrl+G key binding and the hooks that let sual place a
+command on your prompt line. It needs bash 4.0 or newer. Recording the
+piping command line needs bash 4.4 or newer.
+
+Without this line, sual still works as a typed command, but it is a chat
+only: it shows no proposed commands, because it has no way to place one.
+
+## API key and config
+
+sual needs a Groq API key. It reads the key from two places. The
+environment variable wins.
+
+1. The `GROQ_API_KEY` environment variable.
+2. The config file, `~/.config/sual/config`. If `XDG_CONFIG_HOME` is set,
+   the file is `$XDG_CONFIG_HOME/sual/config`.
+
+The config file holds `key = value` lines. Every key is optional. These are
+the defaults:
+
+```
+# api_key = gsk_...
+model = qwen/qwen3.8-27b
+thinking = low
+pipe_lines = 200
+answer_lines = 6
+base_url = https://api.groq.com/openai/v1
+```
+
+| Key | Meaning |
+| --- | --- |
+| `api_key` | The Groq API key. |
+| `model` | The model ID. The model is a preview on Groq, so the ID may change. |
+| `thinking` | The thinking effort: `off`, `low`, `medium`, `high`, or `default`. Thinking is never shown. |
+| `pipe_lines` | Piped input keeps this many lines from the start and this many from the end. |
+| `answer_lines` | How many lines of the answer are shown. |
+| `base_url` | The OpenAI-compatible endpoint. |
+
+The key is sent only to `base_url`. The file holds a secret, so keep it
+private: `chmod 600 ~/.config/sual/config`.
+
+## Usage
+
+### Ctrl+G
+
+Press Ctrl+G at the prompt, type a question, and press Enter.
+
+If you already typed something on the prompt line, that text is the
+question. If you quit without picking a command, the line stays as it was.
+
+Nothing from the interaction enters your history.
+
+### `sual "question"`
+
+```bash
+sual "how do I undo the last git commit"
+```
+
+A picked command appears on a line that looks like your prompt. You can
+edit it. Enter runs it. Ctrl+C, or an empty line, runs nothing.
+
+The `sual ...` line you typed stays in your history, like any typed
+command. The picked command is added after it.
+
+Quote the question if it holds characters the shell treats specially, such
+as `?`, `*`, or `'`.
+
+### Piping
+
+```bash
+make 2>&1 | sual "why does this fail"
+```
+
+The model sees what was piped in. With the hooks set up, it also sees the
+command line that did the piping.
+
+Long output is cut. sual keeps the first 200 lines and the last 200 lines,
+and puts a marker in between that says how many lines were removed. Terminal
+escape codes and other non-text bytes are removed. A single line longer than
+4096 bytes is cut too.
+
+If you give no question, sual asks for one.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| Enter | Ask the typed question. With nothing typed, use the selected command. |
+| Up, Down, Tab | Select a proposed command. |
+| Esc, Ctrl+C | Quit. While an answer is arriving, stop it and get the question back. |
+| Ctrl+D | Quit, when nothing is typed. |
+| Left, Right, Home, End, Ctrl+A, Ctrl+E | Move in the question. |
+| Ctrl+W, Ctrl+U, Ctrl+K | Delete a word, to the start, to the end. |
+
+## How a command reaches your prompt
+
+**From Ctrl+G.** The binding is made with `bind -x`, so readline runs a
+shell function directly. sual draws on `/dev/tty` and prints the chosen
+command on stdout. The function assigns it to `READLINE_LINE`, and readline
+redraws the prompt with the command on it.
+
+**From a typed `sual`.** A typed command, and above all one at the end of a
+pipeline, cannot change the prompt line of the shell that started it. So
+sual saves the chosen command to a private file. The `PROMPT_COMMAND` hook
+finds it, shows it on an editable line that looks like the prompt, and runs
+it with `eval` in the shell itself when you press Enter. It also adds it to
+history.
+
+The hooks keep their files in `$XDG_RUNTIME_DIR/sual-$UID`, or in
+`/tmp/sual-$UID` when `XDG_RUNTIME_DIR` is not set. The directory is
+private to you. The hooks leave an existing `PROMPT_COMMAND` and `PS0` in
+place.
+
+## Limits
+
+* After a command picked from a typed `sual` runs, `$?` in your next prompt
+  holds the exit status of the `sual` line, not of the picked command.
+* The command line of a pipeline comes from `history 1`. If your history
+  settings drop the line, for example `HISTCONTROL=ignorespace` with a
+  leading space, sual sends the piped output without the command line.
+* If the terminal gets narrower while sual is open, sual assumes the
+  terminal rewraps its lines. A terminal that does not, such as xterm, may
+  leave a line behind.
+* Zig's HTTP client reads `https_proxy`, but not `no_proxy`.
+
+## Development
+
+```bash
+zig build test
+```
+
+```bash
+zig build && python3 test/e2e.py
+```
+
+The unit tests cover the config, the trimming, the request and the stream
+parser, the text layout, and the frames the UI draws.
+
+The end-to-end tests need `pip install pyte`. They start a real interactive
+bash in a pseudo-terminal, with a terminal emulator on the other side and a
+mock server in place of Groq. They press keys, then check the screen, the
+shell history, and the requests the server received. They cover the key
+binding, the typed form, pipes, follow-ups, errors, a stopped request,
+`SIGTERM`, the bottom of the screen, small screens, and a resize.
+
+| File | Contents |
+| --- | --- |
+| `src/main.zig` | Arguments, config loading, piped input, and how a pick is delivered. |
+| `src/config.zig` | The config file and its defaults. |
+| `src/trim.zig` | Cleaning and cutting piped input. |
+| `src/prompt.zig` | The system prompt and the first user message. |
+| `src/chat.zig` | The request, the streamed reply, and the proposal tool. |
+| `src/session.zig` | One conversation, and the task that runs a request. |
+| `src/tty.zig` | `/dev/tty`, raw mode, and keys. |
+| `src/text.zig` | Display width and word wrapping. |
+| `src/ui.zig` | The region below the prompt. |
+| `src/init.bash` | The output of `sual init bash`. |
