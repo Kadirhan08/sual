@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Zig comes from PyPI, pinned to the version the project needs.
+      # pyte is the terminal emulator of the end-to-end tests.
+      - name: Install Zig and pyte
+        run: pip install ziglang==0.17.1 pyte==0.8.2
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Unit tests
+        run: python -m ziglang build test
+
+      - name: Build
+        run: python -m ziglang build
+
+      - name: End-to-end tests
+        run: python test/e2e.py
