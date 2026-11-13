@@ -31,6 +31,13 @@ else
   bind -m emacs -x '"\C-g": __sual_widget'
   bind -m vi-insert -x '"\C-g": __sual_widget'
   bind -m vi-command -x '"\C-g": __sual_widget'
+  # Ctrl+G as some terminals and multiplexers send it when extended keys
+  # are on: the kitty form and the xterm modifyOtherKeys form.
+  for __sual_map in emacs vi-insert vi-command; do
+    bind -m "$__sual_map" -x '"\e[103;5u": __sual_widget'
+    bind -m "$__sual_map" -x '"\e[27;5;103~": __sual_widget'
+  done
+  unset __sual_map
 
   # --- Hooks for the typed form --------------------------------------------
 
@@ -88,6 +95,8 @@ else
     fi
     unset __sual_hook
   else
+    # Values inherited from another shell must not point sual at that shell.
+    unset SUAL_SHELL_PID SUAL_STATE_DIR
     printf 'sual: cannot use %s. Commands from a typed `sual` are off.\n' "$__sual_dir" >&2
   fi
 fi

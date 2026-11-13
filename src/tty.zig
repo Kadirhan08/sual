@@ -247,8 +247,13 @@ fn parseEscape(buf: []const u8) Parsed {
                     .home
                 else if (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8"))
                     .end
+                else if (std.mem.startsWith(u8, params, "27;"))
+                    // xterm modifyOtherKeys: `27;modifiers;code~`.
+                    extendedKey(params[3..], true)
                 else
                     .unknown,
+                // The kitty form: `code;modifiers u`.
+                'u' => extendedKey(params, false),
                 else => .unknown,
             };
             return one(key, i + 1);
@@ -272,6 +277,59 @@ fn parseEscape(buf: []const u8) Parsed {
         0x7f => return one(.ctrl_w, 2),
         else => return one(.unknown, 2),
     }
+}
+
+/// A key that a terminal or multiplexer sent in an extended form, which
+/// names the key code and the modifiers. tmux does this with
+/// `extended-keys` on. Only the keys sual uses are mapped.
+fn extendedKey(params: []const u8, modifiers_first: bool) Key {
+    var parts = std.mem.splitScalar(u8, params, ';');
+    const first = parts.next() orelse return .unknown;
+    const second = parts.next() orelse "1";
+    const code_text = if (modifiers_first) second else first;
+    const mod_text = if (modifiers_first) first else second;
+    // A kitty key code can carry alternates after `:`. So can the modifiers.
+    const code = std.fmt.parseInt(u21, std.mem.sliceTo(code_text, ':'), 10) catch return .unknown;
+    const mods = (std.fmt.parseInt(u8, std.mem.sliceTo(mod_text, ':'), 10) catch return .unknown) -| 1;
+    const shift = mods & 1 != 0;
+    const alt = mods & 2 != 0;
+    const ctrl = mods & 4 != 0;
+    if (mods & ~@as(u8, 7) != 0) return .unknown;
+
+    if (ctrl and !alt) {
+        return switch (code) {
+            'a' => .home,
+            'b' => .left,
+            'c' => .ctrl_c,
+            'd' => .ctrl_d,
+            'e' => .end,
+            'f' => .right,
+            'h' => .backspace,
+            'i' => .tab,
+            'j', 'm' => .enter,
+            'k' => .ctrl_k,
+            'n' => .down,
+            'p' => .up,
+            'u' => .ctrl_u,
+            'w' => .ctrl_w,
+            else => .unknown,
+        };
+    }
+    if (alt) {
+        return switch (code) {
+            'b' => .word_left,
+            'f' => .word_right,
+            0x7f => .ctrl_w,
+            else => .unknown,
+        };
+    }
+    return switch (code) {
+        0x1b => .escape,
+        '\r' => .enter,
+        '\t' => if (shift) .shift_tab else .tab,
+        0x7f, 0x08 => .backspace,
+        else => if (code >= 0x20) .{ .char = code } else .unknown,
+    };
 }
 
 /// True for parameters such as `1;5` (Ctrl) or `1;3` (Alt).
@@ -306,6 +364,19 @@ test "escape sequences" {
     try expectKey(.unknown, 6, "\x1b[200~");
     try expectKey(.escape, 1, "\x1b\x1b");
     try expectKey(.word_left, 2, "\x1bb");
+}
+
+test "extended keys" {
+    try expectKey(.ctrl_c, 7, "\x1b[99;5u");
+    try expectKey(.ctrl_d, 8, "\x1b[100;5u");
+    try expectKey(.ctrl_c, 10, "\x1b[27;5;99~");
+    try expectKey(.escape, 5, "\x1b[27u");
+    try expectKey(.enter, 5, "\x1b[13u");
+    try expectKey(.shift_tab, 6, "\x1b[9;2u");
+    try expectKey(.word_left, 7, "\x1b[98;3u");
+    try expectKey(.{ .char = 'a' }, 5, "\x1b[97u");
+    try expectKey(.unknown, 8, "\x1b[103;5u");
+    try expectKey(.unknown, 3, "\x1b[u");
 }
 
 test "incomplete input" {
