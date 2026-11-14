@@ -201,9 +201,16 @@ def check(condition, message):
         raise Failure(message)
 
 
+def box(line):
+    """The text inside a row of the box, without the borders."""
+    if line.startswith("│ ") and line.endswith("│"):
+        return line[2:-1].rstrip()
+    return line
+
+
 def check_no_trace(term, allowed):
     """Nothing sual drew is left on the screen."""
-    for needle in ("Mock answer", HINT, "thinking", "enter:", "esc:", "error:"):
+    for needle in ("Mock answer", HINT, "thinking", "enter:", "esc:", "error:", "╭", "│", "╰"):
         check(needle not in term.text(), f"{needle!r} is still on the screen:\n{term.text()}")
     check(term.used_lines() == allowed, f"screen is {term.used_lines()!r}, expected {allowed!r}")
 
@@ -216,17 +223,20 @@ def test_key_binding_pick(ctx):
     term = ctx.terminal()
     term.send(CTRL_G)
     term.wait_text("enter: ask")
-    check(term.lines()[0] == "?", f"input row is {term.lines()[0]!r}")
+    check(term.lines()[0].startswith("╭─ sual ─"), f"top border is {term.lines()[0]!r}")
+    check(box(term.lines()[1]) == "?", f"input row is {term.lines()[1]!r}")
+    check(all(len(line) == 79 for line in term.used_lines()), "the box is not 79 columns wide")
     term.send("how do I list files")
     term.send(ENTER)
     term.wait_text("enter: use command")
     lines = term.used_lines()
-    check(lines[0] == "? how do I list files", f"question row: {lines[0]!r}")
-    check(lines[1] == "Mock answer 1 to: how do I list files", f"answer row: {lines[1]!r}")
-    check(lines[2] == "> echo picked-1 && cd /tmp", f"first proposal: {lines[2]!r}")
-    check(lines[3] == "  ls -la | head -n 3", f"second proposal: {lines[3]!r}")
+    check(lines[0].startswith("╭─ sual ─ ? how do I list files ─"), f"question row: {lines[0]!r}")
+    check(box(lines[1]) == "Mock answer 1 to: how do I list files", f"answer row: {lines[1]!r}")
+    check(box(lines[2]) == "❯ echo picked-1 && cd /tmp", f"first proposal: {lines[2]!r}")
+    check(box(lines[3]) == "  ls -la | head -n 3", f"second proposal: {lines[3]!r}")
+    check(lines[-1].startswith("╰─ enter: use command"), f"bottom border: {lines[-1]!r}")
     term.send(DOWN)
-    term.wait_text("> ls -la | head -n 3")
+    term.wait_text("❯ ls -la | head -n 3")
     term.send(ENTER)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT + "ls -la | head -n 3", "the command on the prompt")
     check_no_trace(term, [PROMPT + "ls -la | head -n 3"])
@@ -248,7 +258,7 @@ def test_key_binding_uses_typed_text(ctx):
     term.send("largest files here")
     term.send(CTRL_G)
     term.wait_text("enter: use command")
-    check(term.lines()[0] == "? largest files here", f"question row: {term.lines()[0]!r}")
+    check(term.lines()[0].startswith("╭─ sual ─ ? largest files here ─"), f"question row: {term.lines()[0]!r}")
     term.send(ESC)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT + "largest files here", "the old prompt line")
     check_no_trace(term, [PROMPT + "largest files here"])
@@ -345,7 +355,7 @@ def test_follow_up(ctx):
     term.wait_text("enter: ask")
     term.send(ENTER)
     term.wait_text("Mock answer 2")
-    term.wait_text("> echo picked-2 && cd /tmp")
+    term.wait_text("❯ echo picked-2 && cd /tmp")
     check("Mock answer 1" not in term.text(), "the first answer is still shown")
     term.send(ESC)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
@@ -397,7 +407,7 @@ def test_stop_request(ctx):
     term.send(ESC)
     term.wait_text("enter: ask")
     check(time.time() - start < 3, "stopping took too long")
-    check(term.lines()[0] == "? a slow one", f"the question was not handed back: {term.lines()[0]!r}")
+    check(box(term.lines()[1]) == "? a slow one", f"the question was not handed back: {term.lines()[1]!r}")
     term.send(CTRL_C)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
     check_no_trace(term, [PROMPT.rstrip()])
@@ -500,7 +510,7 @@ def test_long_answer_and_small_screen(ctx):
     term.send("sual a long one\r")
     term.wait_text("enter: use command")
     lines = term.used_lines()
-    answer = [line for line in lines if line.startswith("answer line")]
+    answer = [box(line) for line in lines if box(line).startswith("answer line")]
     check(answer == [f"answer line {n}" for n in range(7, 13)], f"answer rows: {answer!r}")
     term.send(ESC)
     term.wait_gone(HINT)
@@ -525,7 +535,7 @@ def test_resize(ctx):
     term.resize(100, 30)
     time.sleep(0.5)
     term.pump()
-    check("> echo picked-1 && cd /tmp" in term.text(), "the region is gone after a resize")
+    check("❯ echo picked-1 && cd /tmp" in term.text(), "the region is gone after a resize")
     term.send(ESC)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
     check_no_trace(term, [PROMPT.rstrip()])

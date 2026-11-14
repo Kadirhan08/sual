@@ -26,6 +26,17 @@ const init_bash = @embedFile("init.bash");
 const shell_pid_env = "SUAL_SHELL_PID";
 const state_dir_env = "SUAL_STATE_DIR";
 
+/// "sual" in the figlet "slant" font.
+const logo = [_][]const u8{
+    "                     __",
+    "   _______  ______ _/ /",
+    "  / ___/ / / / __ `/ /",
+    " (__  ) /_/ / /_/ / /",
+    "/____/\\__,_/\\__,_/_/",
+};
+/// One color for each line of the logo, from cyan to magenta.
+const logo_colors = [logo.len][]const u8{ "\x1b[1;96m", "\x1b[1;36m", "\x1b[1;94m", "\x1b[1;35m", "\x1b[1;95m" };
+
 const usage =
     \\sual - quick LLM help for terminal work
     \\
@@ -126,6 +137,39 @@ fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) u8 {
     const message = std.fmt.allocPrint(arena, "sual: " ++ fmt ++ "\n", args) catch "sual: out of memory\n";
     writeFd(2, message);
     return 1;
+}
+
+/// Colors are off when `NO_COLOR` is set, or the terminal has none.
+fn wantsColor(env: *const std.process.Environ.Map) bool {
+    if (env.get("NO_COLOR")) |v| {
+        if (v.len > 0) return false;
+    }
+    if (env.get("TERM")) |term| {
+        if (std.mem.eql(u8, term, "dumb")) return false;
+    }
+    return true;
+}
+
+/// Whether the locale says that the terminal shows UTF-8.
+fn wantsUnicode(env: *const std.process.Environ.Map) bool {
+    for ([_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" }) |name| {
+        const value = env.get(name) orelse continue;
+        if (value.len == 0) continue;
+        return std.ascii.findIgnoreCase(value, "utf-8") != null or
+            std.ascii.findIgnoreCase(value, "utf8") != null;
+    }
+    return false;
+}
+
+fn printHelp(color: bool) void {
+    for (logo, logo_colors) |line, line_color| {
+        if (color) out(line_color);
+        out(line);
+        if (color) out("\x1b[0m");
+        out("\n");
+    }
+    out("\n");
+    out(usage);
 }
 
 fn isTty(fd: posix.fd_t) bool {
@@ -297,7 +341,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const ask = switch (command) {
         .help => {
-            out(usage);
+            printHelp(isTty(1) and wantsColor(env));
             return 0;
         },
         .version => {
@@ -356,7 +400,10 @@ pub fn main(init: std.process.Init) !u8 {
     session.command_line = command_line;
 
     tty.enterRaw() catch return fail(arena, "cannot use the terminal", .{});
-    var ui: ui_mod.Ui = .init(arena, init.gpa, &tty, &session, .{ .answer_lines = config.answer_lines });
+    var ui: ui_mod.Ui = .init(arena, init.gpa, &tty, &session, .{
+        .answer_lines = config.answer_lines,
+        .look = .{ .color = wantsColor(env), .unicode = wantsUnicode(env) },
+    });
     defer ui.deinit();
 
     const outcome = try ui.run(if (ask.question.len > 0) ask.question else null);
@@ -428,6 +475,26 @@ test "arguments" {
     // A longer question that starts with "init" is a question.
     const long = try parseTest(arena, &.{ "init", "a", "git repo" });
     try testing.expectEqualStrings("init a git repo", long.ask.question);
+}
+
+test "the look follows the environment" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expect(wantsColor(&env));
+    try testing.expect(!wantsUnicode(&env));
+
+    try env.put("LANG", "en_US.UTF-8");
+    try testing.expect(wantsUnicode(&env));
+    try env.put("LC_ALL", "C");
+    try testing.expect(!wantsUnicode(&env));
+    try env.put("LC_ALL", "C.utf8");
+    try testing.expect(wantsUnicode(&env));
+
+    try env.put("TERM", "dumb");
+    try testing.expect(!wantsColor(&env));
+    try env.put("TERM", "xterm");
+    try env.put("NO_COLOR", "1");
+    try testing.expect(!wantsColor(&env));
 }
 
 test "history number is stripped" {

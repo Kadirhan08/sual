@@ -8,13 +8,18 @@ had typed it. You press Enter, and your own shell runs it.
 
 ```
 $ ▌                                  press Ctrl+G
-? how do I find the largest files here
-Use du to list sizes, then sort them. The second one lists only files.
-> du -ah . | sort -rh | head -n 20
-  find . -type f -printf '%s %p\n' | sort -rn | head -n 20
-?
-enter: use command   up/down: select   type: follow up   esc: quit
+╭─ sual ─ ? how do I find the largest files here ──────────────────────╮
+│ Use du to list sizes, then sort them. The second one lists only      │
+│ files.                                                               │
+│ ❯ du -ah . | sort -rh | head -n 20                                   │
+│   find . -type f -printf '%s %p\n' | sort -rn | head -n 20           │
+├──────────────────────────────────────────────────────────────────────┤
+│ ?                                                                    │
+╰─ enter: use command   up/down: select   type: follow up   esc: quit ─╯
 ```
+
+The box is drawn in color. Set `NO_COLOR` to turn the colors off. When the
+locale is not UTF-8, the box is drawn in plain ASCII (`+`, `-`, `|`).
 
 After Enter, the answer is gone and the prompt holds the command:
 
