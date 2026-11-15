@@ -26,17 +26,6 @@ const init_bash = @embedFile("init.bash");
 const shell_pid_env = "SUAL_SHELL_PID";
 const state_dir_env = "SUAL_STATE_DIR";
 
-/// "sual" in the figlet "slant" font.
-const logo = [_][]const u8{
-    "                     __",
-    "   _______  ______ _/ /",
-    "  / ___/ / / / __ `/ /",
-    " (__  ) /_/ / /_/ / /",
-    "/____/\\__,_/\\__,_/_/",
-};
-/// One color for each line of the logo, from cyan to magenta.
-const logo_colors = [logo.len][]const u8{ "\x1b[1;96m", "\x1b[1;36m", "\x1b[1;94m", "\x1b[1;35m", "\x1b[1;95m" };
-
 const usage =
     \\sual - quick LLM help for terminal work
     \\
@@ -159,17 +148,6 @@ fn wantsUnicode(env: *const std.process.Environ.Map) bool {
             std.ascii.findIgnoreCase(value, "utf8") != null;
     }
     return false;
-}
-
-fn printHelp(color: bool) void {
-    for (logo, logo_colors) |line, line_color| {
-        if (color) out(line_color);
-        out(line);
-        if (color) out("\x1b[0m");
-        out("\n");
-    }
-    out("\n");
-    out(usage);
 }
 
 fn isTty(fd: posix.fd_t) bool {
@@ -341,7 +319,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const ask = switch (command) {
         .help => {
-            printHelp(isTty(1) and wantsColor(env));
+            out(usage);
             return 0;
         },
         .version => {
