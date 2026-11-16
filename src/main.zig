@@ -128,6 +128,28 @@ fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) u8 {
     return 1;
 }
 
+/// Colors are off when `NO_COLOR` is set, or the terminal has none.
+fn wantsColor(env: *const std.process.Environ.Map) bool {
+    if (env.get("NO_COLOR")) |v| {
+        if (v.len > 0) return false;
+    }
+    if (env.get("TERM")) |term| {
+        if (std.mem.eql(u8, term, "dumb")) return false;
+    }
+    return true;
+}
+
+/// Whether the locale says that the terminal shows UTF-8.
+fn wantsUnicode(env: *const std.process.Environ.Map) bool {
+    for ([_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" }) |name| {
+        const value = env.get(name) orelse continue;
+        if (value.len == 0) continue;
+        return std.ascii.findIgnoreCase(value, "utf-8") != null or
+            std.ascii.findIgnoreCase(value, "utf8") != null;
+    }
+    return false;
+}
+
 fn isTty(fd: posix.fd_t) bool {
     _ = posix.tcgetattr(fd) catch return false;
     return true;
@@ -433,7 +455,10 @@ pub fn main(init: std.process.Init) !u8 {
     session.command_line = command_line;
 
     tty.enterRaw() catch return fail(arena, "cannot use the terminal", .{});
-    var ui: ui_mod.Ui = .init(arena, init.gpa, &tty, &session, .{ .answer_lines = config.answer_lines });
+    var ui: ui_mod.Ui = .init(arena, init.gpa, &tty, &session, .{
+        .answer_lines = config.answer_lines,
+        .look = .{ .color = wantsColor(env), .unicode = wantsUnicode(env) },
+    });
     defer ui.deinit();
 
     const outcome = try ui.run(if (ask.question.len > 0) ask.question else null);
@@ -515,6 +540,26 @@ test "parent process from /proc stat" {
     try testing.expectEqual(@as(?linux.pid_t, null), parseStatParent("9 (bash) S"));
     // This test's own parent is found through the real /proc.
     try testing.expectEqual(@as(?linux.pid_t, linux.getppid()), parentOf(linux.getpid()));
+}
+
+test "the look follows the environment" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expect(wantsColor(&env));
+    try testing.expect(!wantsUnicode(&env));
+
+    try env.put("LANG", "en_US.UTF-8");
+    try testing.expect(wantsUnicode(&env));
+    try env.put("LC_ALL", "C");
+    try testing.expect(!wantsUnicode(&env));
+    try env.put("LC_ALL", "C.utf8");
+    try testing.expect(wantsUnicode(&env));
+
+    try env.put("TERM", "dumb");
+    try testing.expect(!wantsColor(&env));
+    try env.put("TERM", "xterm");
+    try env.put("NO_COLOR", "1");
+    try testing.expect(!wantsColor(&env));
 }
 
 test "history number is stripped" {
