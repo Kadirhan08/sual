@@ -6,8 +6,12 @@ terminal emulator (pyte) on the other side, and a mock server in place of
 Groq. The tests then press keys and look at the screen, the shell history,
 and the requests the server received.
 
+The tmux tests do the same inside tmux. Each one starts a tmux server of
+its own, sends keys to a pane, and reads the pane back. They are skipped
+when tmux is not installed.
+
 Run:  zig build && python3 test/e2e.py [test name ...]
-Needs: python3, bash, and `pip install pyte`.
+Needs: python3, bash, and `pip install pyte`. tmux for the tmux tests.
 """
 
 import json
@@ -40,6 +44,10 @@ DOWN = b"\x1b[B"
 
 
 class Failure(Exception):
+    pass
+
+
+class Skip(Exception):
     pass
 
 
@@ -167,6 +175,151 @@ class Terminal:
         os.close(self.fd)
 
 
+class Tmux:
+    """A tmux server of its own. bash runs in its panes.
+
+    The server starts detached, so tmux itself is the terminal: keys go in
+    with `send-keys` and the screen comes back with `capture-pane`.
+
+    init:        the panes load the sual integration.
+    login:       the panes are login shells, tmux's default. They read
+                 ~/.bash_profile, which here does not load the integration.
+    server_env:  extra variables in the environment tmux starts from. Every
+                 pane inherits them, as it does from the shell that ran tmux.
+    options:     extra lines for the tmux config file.
+    """
+
+    def __init__(self, home, port, init=True, login=False, server_env=None, options=(), cols=80, rows=24):
+        if not shutil.which("tmux"):
+            raise Skip("tmux is not installed")
+        self.home = home
+        self.runtime = os.path.join(home, "run")
+        self.state_dir = os.path.join(self.runtime, f"sual-{os.getuid()}")
+        self.socket = os.path.join(home, "tmux.sock")
+
+        config_dir = os.path.join(home, ".config", "sual")
+        os.makedirs(config_dir, exist_ok=True)
+        with open(os.path.join(config_dir, "config"), "w") as f:
+            f.write(f"api_key = good-key\nbase_url = http://127.0.0.1:{port}/v1\n")
+        os.makedirs(self.runtime, mode=0o700, exist_ok=True)
+
+        settings = f"PS1='{PROMPT}'\nHISTFILE={home}/history\nHISTCONTROL=\n"
+        rc = os.path.join(home, "bashrc")
+        with open(rc, "w") as f:
+            f.write(settings)
+            if init:
+                f.write('eval "$(sual init bash)"\n')
+        with open(os.path.join(home, ".bash_profile"), "w") as f:
+            # /etc/profile may set PATH again, so the login shell sets it too.
+            f.write(f"PATH={BIN_DIR}:/usr/bin:/bin\n" + settings)
+
+        conf = os.path.join(home, "tmux.conf")
+        with open(conf, "w") as f:
+            f.write("set -g default-shell /bin/bash\n")
+            if not login:
+                f.write(f"set -g default-command 'bash --noprofile --rcfile {rc} -i'\n")
+            for line in options:
+                f.write(line + "\n")
+
+        self.env = {
+            "HOME": home,
+            "PATH": BIN_DIR + ":/usr/bin:/bin",
+            "TERM": "xterm-256color",
+            "XDG_RUNTIME_DIR": self.runtime,
+            "LANG": "C.UTF-8",
+        }
+        self.env.update(server_env or {})
+        self.tmux("-f", conf, "new-session", "-d", "-x", str(cols), "-y", str(rows), "-c", home)
+        self.pane = self.tmux("display-message", "-p", "#{pane_id}").strip()
+        self.wait_prompt()
+
+    def tmux(self, *args):
+        result = subprocess.run(
+            ["tmux", "-S", self.socket, *args], env=self.env, capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise Failure(f"tmux {' '.join(args)} failed: {result.stderr.strip()}")
+        return result.stdout
+
+    def split(self):
+        """Opens a second pane and makes it the one the test talks to."""
+        self.pane = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-c", self.home).strip()
+        self.wait_prompt()
+        return self.pane
+
+    def pane_shell_pid(self):
+        return int(self.tmux("display-message", "-p", "-t", self.pane, "#{pane_pid}"))
+
+    def keys(self, *names):
+        """Presses keys by their tmux names, such as C-g, Enter, Down."""
+        self.tmux("send-keys", "-t", self.pane, *names)
+
+    def send(self, text):
+        """Types text. A trailing carriage return is the Enter key."""
+        enter = text.endswith("\r")
+        text = text.rstrip("\r")
+        if text:
+            self.tmux("send-keys", "-t", self.pane, "-l", "--", text)
+        if enter:
+            self.keys("Enter")
+
+    def lines(self):
+        return [line.rstrip() for line in self.tmux("capture-pane", "-p", "-t", self.pane).split("\n")]
+
+    def text(self):
+        return "\n".join(self.lines())
+
+    def used_lines(self):
+        lines = self.lines()
+        while lines and not lines[-1]:
+            lines.pop()
+        return lines
+
+    def line_at_cursor(self):
+        y = int(self.tmux("display-message", "-p", "-t", self.pane, "#{cursor_y}"))
+        lines = self.lines()
+        return lines[y] if y < len(lines) else ""
+
+    def wait_for(self, predicate, what, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        raise Failure(f"timed out waiting for {what}. Pane:\n{self.text()}")
+
+    def wait_text(self, needle, timeout=10.0):
+        self.wait_for(lambda: needle in self.text(), f"{needle!r}", timeout)
+
+    def wait_gone(self, needle, timeout=10.0):
+        self.wait_for(lambda: needle not in self.text(), f"{needle!r} to go away", timeout)
+
+    def wait_prompt(self):
+        self.wait_for(lambda: self.line_at_cursor() == PROMPT.rstrip(), "an empty prompt")
+
+    def wait_line(self, expected):
+        self.wait_for(lambda: self.line_at_cursor() == expected, f"the line {expected!r}")
+
+    def history(self):
+        path = os.path.join(self.home, "history-dump")
+        self.send(f" history -w {path}\r")
+        self.wait_for(lambda: os.path.exists(path), "the history dump")
+        time.sleep(0.1)
+        with open(path) as f:
+            entries = [line.rstrip("\n") for line in f]
+        os.remove(path)
+        return [e for e in entries if "history -w" not in e]
+
+    def pending_files(self):
+        """The picks that sual saved and no shell has taken yet."""
+        if not os.path.isdir(self.state_dir):
+            return []
+        return sorted(name for name in os.listdir(self.state_dir) if name.startswith("pending."))
+
+    def close(self):
+        subprocess.run(["tmux", "-S", self.socket, "kill-server"], env=self.env, capture_output=True)
+
+
 class Context:
     def __init__(self, port, log_path):
         self.port = port
@@ -178,6 +331,13 @@ class Context:
         home = tempfile.mkdtemp(prefix="sual-e2e-")
         self.homes.append(home)
         term = Terminal(home, self.port, **kwargs)
+        self.terminals.append(term)
+        return term
+
+    def tmux(self, **kwargs):
+        home = tempfile.mkdtemp(prefix="sual-e2e-")
+        self.homes.append(home)
+        term = Tmux(home, self.port, **kwargs)
         self.terminals.append(term)
         return term
 
@@ -565,6 +725,205 @@ def test_declare_is_global(ctx):
     term.run("echo var=$sual_test_var", "var=kept")
 
 
+def test_widget_without_terminal(ctx):
+    """With no terminal, the key binding form prints nothing to put on the prompt."""
+    home = tempfile.mkdtemp(prefix="sual-e2e-")
+    ctx.homes.append(home)
+    os.makedirs(os.path.join(home, ".config", "sual"))
+    with open(os.path.join(home, ".config", "sual", "config"), "w") as f:
+        f.write(f"api_key = good-key\nbase_url = http://127.0.0.1:{ctx.port}/v1\n")
+    ctx.clear_requests()
+    result = subprocess.run(
+        [os.path.join(BIN_DIR, "sual"), "--widget", "--", "how do I list files"],
+        env={"HOME": home, "PATH": "/usr/bin:/bin"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        start_new_session=True,  # No controlling terminal.
+        timeout=10,
+    )
+    check(result.stdout == "", f"stdout would land on the prompt line: {result.stdout!r}")
+    check(result.returncode != 0, "the exit status is 0")
+    check("no terminal" in result.stderr, f"stderr is {result.stderr!r}")
+    check(ctx.requests() == [], "a request was sent")
+
+
+# --- Tests inside tmux -----------------------------------------------------
+
+FIRST_PICK = "echo picked-1 && cd /tmp"
+SECOND_PICK = "ls -la | head -n 3"
+
+
+def tmux_key_binding_pick(term):
+    """Ctrl+G, a question, Down, Enter. The second proposal is on the prompt."""
+    term.keys("C-g")
+    term.wait_text("enter: ask")
+    term.send("how do I list files\r")
+    term.wait_text("enter: use command")
+    check("> " + FIRST_PICK in term.lines(), f"no first proposal:\n{term.text()}")
+    check("  " + SECOND_PICK in term.lines(), f"no second proposal:\n{term.text()}")
+    term.keys("Down")
+    term.wait_text("> " + SECOND_PICK)
+    term.keys("Enter")
+    term.wait_line(PROMPT + SECOND_PICK)
+
+
+def tmux_typed_pick(term, question="go to tmp"):
+    """A typed `sual`, Enter on the first proposal. It is on the confirm line."""
+    term.send(f'sual "{question}"\r')
+    term.wait_text("enter: use command")
+    term.keys("Enter")
+    term.wait_line(PROMPT + FIRST_PICK)
+
+
+def test_tmux_key_binding_pick(ctx):
+    """In a tmux pane, Ctrl+G and a pick leave the command on the prompt line."""
+    term = ctx.tmux()
+    tmux_key_binding_pick(term)
+    check_no_trace(term, [PROMPT + SECOND_PICK])
+    term.keys("Enter")
+    term.wait_text("total ")
+    history = term.history()
+    check(history == [SECOND_PICK], f"history is {history!r}")
+    request = ctx.requests()[-1]
+    check(request["tools"][0]["function"]["name"] == "propose_command", "the tool was not sent")
+
+
+def test_tmux_key_binding_quit(ctx):
+    """In a tmux pane, Esc erases everything and keeps the typed line."""
+    term = ctx.tmux()
+    term.send("largest files here")
+    term.keys("C-g")
+    term.wait_text("enter: use command")
+    term.keys("Escape")
+    term.wait_line(PROMPT + "largest files here")
+    check_no_trace(term, [PROMPT + "largest files here"])
+
+
+def test_tmux_typed_form(ctx):
+    """In a tmux pane, a typed `sual` hands the pick to the shell, which runs it."""
+    term = ctx.tmux()
+    tmux_typed_pick(term)
+    check_no_trace(term, [PROMPT + 'sual "go to tmp"', PROMPT + FIRST_PICK])
+    term.keys("Enter")
+    term.wait_text("\npicked-1\n" + PROMPT.rstrip())
+    term.send("pwd\r")
+    term.wait_text("\n/tmp\n")
+    history = term.history()
+    check(history == ['sual "go to tmp"', FIRST_PICK, "pwd"], f"history is {history!r}")
+    check(term.pending_files() == [], f"left behind: {term.pending_files()!r}")
+
+
+def test_tmux_piped_input(ctx):
+    """In a tmux pane, piped output and the piping command line reach the model."""
+    term = ctx.tmux()
+    ctx.clear_requests()
+    term.send('echo some-output | sual "what is this"\r')
+    term.wait_text("enter: use command")
+    term.keys("Enter")
+    term.wait_line(PROMPT + FIRST_PICK)
+    content = ctx.requests()[-1]["messages"][-1]["content"]
+    check("some-output" in content, f"the piped output is missing: {content!r}")
+    check('echo some-output | sual "what is this"' in content, f"the command line is missing: {content!r}")
+
+
+def test_tmux_split_pane(ctx):
+    """A pane made by a split has its own shell. The pick goes to that shell."""
+    term = ctx.tmux()
+    first = term.pane
+    term.split()
+    check(term.pane != first, "the split made no new pane")
+    tmux_key_binding_pick(term)
+    term.keys("C-u")
+    term.wait_prompt()
+    tmux_typed_pick(term)
+    term.keys("Enter")
+    term.wait_text("\npicked-1\n")
+    # The first pane saw nothing of it.
+    term.pane = first
+    check(term.used_lines() == [PROMPT.rstrip()], f"the first pane is {term.used_lines()!r}")
+    term.send("\r")
+    term.wait_for(lambda: term.used_lines() == [PROMPT.rstrip()] * 2, "a second empty prompt")
+
+
+def test_tmux_inherited_settings(ctx):
+    """tmux was started from a shell with the integration. A pane that loads
+    it too must use its own shell, not the one tmux was started from."""
+    outer_dir = tempfile.mkdtemp(prefix="sual-e2e-outer-")
+    ctx.homes.append(outer_dir)
+    term = ctx.tmux(server_env={"SUAL_SHELL_PID": str(os.getpid()), "SUAL_STATE_DIR": outer_dir})
+    tmux_key_binding_pick(term)
+    term.keys("C-u")
+    term.wait_prompt()
+    tmux_typed_pick(term)
+    term.keys("Enter")
+    term.wait_text("\npicked-1\n")
+    check(os.listdir(outer_dir) == [], f"the outer shell got {os.listdir(outer_dir)!r}")
+
+
+def test_tmux_login_shell_without_integration(ctx):
+    """tmux's default pane is a login shell, which does not read ~/.bashrc. It
+    inherits the settings of the shell that started tmux. sual must not offer
+    a command it cannot deliver, and must say what is wrong."""
+    outer_dir = tempfile.mkdtemp(prefix="sual-e2e-outer-")
+    ctx.homes.append(outer_dir)
+    term = ctx.tmux(
+        login=True,
+        server_env={"SUAL_SHELL_PID": str(os.getpid()), "SUAL_STATE_DIR": outer_dir},
+    )
+    ctx.clear_requests()
+    term.send('sual "how do I list files"\r')
+    term.wait_text("type: follow up")
+    check("echo picked" not in term.text(), "a proposal is shown that cannot be delivered")
+    term.keys("Escape")
+    term.wait_text("has not loaded the")
+    term.wait_text('eval "$(sual init bash)"')
+    term.wait_prompt()
+    check(HINT not in term.text(), f"the chat was not erased:\n{term.text()}")
+    check("tools" not in ctx.requests()[-1], "the tool was sent")
+    check(os.listdir(outer_dir) == [], f"the outer shell got {os.listdir(outer_dir)!r}")
+
+    # Loading the integration in the pane, as the note says, makes it work.
+    term.send('eval "$(sual init bash)"\r')
+    term.send("clear\r")
+    term.wait_for(lambda: term.used_lines() == [PROMPT.rstrip()], "a cleared pane")
+    tmux_typed_pick(term)
+    term.keys("C-c")
+    term.wait_prompt()
+    tmux_key_binding_pick(term)
+    check(os.listdir(outer_dir) == [], f"the outer shell got {os.listdir(outer_dir)!r}")
+
+
+def test_tmux_state_dir_removed(ctx):
+    """The runtime directory can go away under a pane that lives on, for
+    example at logout. A pick must still reach the shell."""
+    term = ctx.tmux()
+    check(os.path.isdir(term.state_dir), "the integration made no state directory")
+    shutil.rmtree(term.state_dir)
+    tmux_typed_pick(term)
+    term.keys("Enter")
+    term.wait_text("\npicked-1\n")
+    check(os.stat(term.state_dir).st_mode & 0o777 == 0o700, "the new state directory is not private")
+
+
+def test_tmux_extended_keys(ctx):
+    """With tmux's extended keys on, Ctrl+G still opens sual, and the keys
+    inside sual still work."""
+    term = ctx.tmux(options=["set -s extended-keys always"])
+    tmux_key_binding_pick(term)
+    term.keys("C-u")
+    term.wait_prompt()
+    term.keys("C-g")
+    term.wait_text("enter: ask")
+    term.send("slow question\r")
+    term.wait_text("This will take a while")
+    term.keys("C-c")  # Stops the request and hands the question back.
+    term.wait_text("enter: ask")
+    term.keys("C-c")  # Quits.
+    term.wait_prompt()
+    check_no_trace(term, [PROMPT.rstrip()])
+
+
 TESTS = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
 
 
@@ -591,6 +950,8 @@ def main():
             try:
                 test(ctx)
                 print(f"ok    {name}")
+            except Skip as skip:
+                print(f"skip  {name}: {skip}")
             except Failure as failure:
                 failed += 1
                 print(f"FAIL  {name}\n      {failure}")

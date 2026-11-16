@@ -180,6 +180,8 @@ fn readPiped(arena: Allocator, gpa: Allocator, keep: usize) !prompt.Piped {
 
 /// Where the shell integration keeps its files for this shell.
 const Hooks = struct {
+    shell_pid: linux.pid_t,
+    dir: [:0]const u8,
     pending_path: [:0]const u8,
     command_line_path: []const u8,
 
@@ -190,10 +192,31 @@ const Hooks = struct {
         for (pid) |c| {
             if (!std.ascii.isDigit(c)) return null;
         }
+        const shell_pid = std.fmt.parseInt(linux.pid_t, pid, 10) catch return null;
         return .{
+            .shell_pid = shell_pid,
+            .dir = try std.fmt.allocPrintSentinel(arena, "{s}", .{dir}, 0),
             .pending_path = try std.fmt.allocPrintSentinel(arena, "{s}/pending.{s}", .{ dir, pid }, 0),
             .command_line_path = try std.fmt.allocPrint(arena, "{s}/cmdline.{s}", .{ dir, pid }),
         };
+    }
+
+    /// False when the variables were inherited from another shell. A tmux
+    /// pane, a pane of another multiplexer, or a nested shell that did not
+    /// load the integration still carries the variables of the shell that
+    /// started it. That shell is not waiting for a command from this
+    /// terminal, so a pick saved for it would be lost, or would show up on
+    /// the wrong prompt.
+    fn shellIsOurs(h: Hooks) bool {
+        var pid = linux.getppid();
+        var steps: usize = 0;
+        while (steps < 256) : (steps += 1) {
+            if (pid == h.shell_pid) return true;
+            if (pid <= 1) return false;
+            // Without /proc there is nothing to check. Trust the variables.
+            pid = parentOf(pid) orelse return steps == 0;
+        }
+        return false;
     }
 
     /// The command line that is running now, as the `PS0` hook recorded it.
@@ -208,13 +231,14 @@ const Hooks = struct {
 
     /// Saves the chosen command for the `PROMPT_COMMAND` hook.
     fn savePending(h: Hooks, command: []const u8) bool {
-        const rc = linux.open(h.pending_path, .{
-            .ACCMODE = .WRONLY,
-            .CREAT = true,
-            .TRUNC = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-        }, 0o600);
+        var rc = h.openPending();
+        if (linux.errno(rc) == .NOENT) {
+            // The directory is gone. A runtime directory is removed at
+            // logout, and a shell in tmux lives on. Only a directory made
+            // here is used: one that somebody else made in between is not.
+            if (linux.errno(linux.mkdir(h.dir, 0o700)) != .SUCCESS) return false;
+            rc = h.openPending();
+        }
         if (linux.errno(rc) != .SUCCESS) return false;
         const fd: posix.fd_t = @intCast(rc);
         defer _ = linux.close(fd);
@@ -222,7 +246,50 @@ const Hooks = struct {
         writeFd(fd, "\n");
         return true;
     }
+
+    fn openPending(h: Hooks) usize {
+        return linux.open(h.pending_path, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        }, 0o600);
+    }
 };
+
+/// The parent of process `pid`, from `/proc/<pid>/stat`.
+fn parentOf(pid: linux.pid_t) ?linux.pid_t {
+    var path_buf: [40]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return null;
+    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [512]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    return parseStatParent(buf[0..n]);
+}
+
+/// The line is `pid (name) state ppid ...`. The name can hold spaces and
+/// parentheses, so the fields are counted from the last `)`.
+fn parseStatParent(stat: []const u8) ?linux.pid_t {
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+    _ = fields.next() orelse return null;
+    const ppid = fields.next() orelse return null;
+    return std.fmt.parseInt(linux.pid_t, ppid, 10) catch null;
+}
+
+const stale_hooks_note =
+    \\sual: no commands were proposed, because this shell has not loaded the
+    \\sual integration. It only inherited the settings of another shell.
+    \\Run `eval "$(sual init bash)"` here. A login shell, such as a new tmux
+    \\pane, reads ~/.bash_profile and not ~/.bashrc, so put the line where
+    \\this shell reads it.
+    \\
+;
 
 /// `history 1` prints `  123  command` or `  123* command`.
 fn stripHistoryNumber(raw: []const u8) []const u8 {
@@ -328,7 +395,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     // Proposals are shown only when a chosen command can be placed on the
     // prompt line: from the key binding, or through the shell hooks.
-    const hooks = try Hooks.detect(arena, env);
+    var hooks = try Hooks.detect(arena, env);
+    var stale_hooks = false;
+    if (hooks) |h| {
+        if (!h.shellIsOurs()) {
+            hooks = null;
+            stale_hooks = !ask.widget;
+        }
+    }
     const can_propose = ask.widget or hooks != null;
     const command_line = if (has_piped and hooks != null) hooks.?.commandLine(arena, io) else null;
 
@@ -336,6 +410,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer client.deinit();
 
     var tty = tty_mod.Tty.open() catch {
+        // The key binding puts stdout on the prompt line. An answer is not
+        // a command, so it must not go there.
+        if (ask.widget) return fail(arena, "no terminal to draw on", .{});
         // No terminal: print the answer and leave.
         if (ask.question.len == 0) return fail(arena, "no terminal to ask on. Pass the question as an argument", .{});
         const first = try prompt.firstUserMessage(arena, ask.question, piped, command_line);
@@ -361,6 +438,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const outcome = try ui.run(if (ask.question.len > 0) ask.question else null);
     tty.restore();
+    if (stale_hooks) writeFd(2, stale_hooks_note);
 
     switch (outcome) {
         .quit => {},
@@ -428,6 +506,15 @@ test "arguments" {
     // A longer question that starts with "init" is a question.
     const long = try parseTest(arena, &.{ "init", "a", "git repo" });
     try testing.expectEqualStrings("init a git repo", long.ask.question);
+}
+
+test "parent process from /proc stat" {
+    try testing.expectEqual(@as(?linux.pid_t, 77), parseStatParent("1234 (bash) S 77 1234 77 34816 ..."));
+    try testing.expectEqual(@as(?linux.pid_t, 5), parseStatParent("9 (a) b) c) R 5 9"));
+    try testing.expectEqual(@as(?linux.pid_t, null), parseStatParent("9 (bash"));
+    try testing.expectEqual(@as(?linux.pid_t, null), parseStatParent("9 (bash) S"));
+    // This test's own parent is found through the real /proc.
+    try testing.expectEqual(@as(?linux.pid_t, linux.getppid()), parentOf(linux.getpid()));
 }
 
 test "history number is stripped" {

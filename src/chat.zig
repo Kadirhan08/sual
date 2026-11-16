@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const text_mod = @import("text.zig");
 
 pub const tool_name = "propose_command";
 
@@ -305,19 +306,10 @@ pub fn parseCommand(arena: Allocator, arguments: []const u8) Allocator.Error!?[]
         else => return null,
     };
     // A command goes onto one prompt line, so line breaks become spaces and
-    // other control characters are dropped.
-    const out = try arena.alloc(u8, args.command.len);
-    var n: usize = 0;
-    for (args.command) |c| {
-        if (c == '\n' or c == '\r' or c == '\t') {
-            out[n] = ' ';
-            n += 1;
-        } else if (c >= 0x20 and c != 0x7f) {
-            out[n] = c;
-            n += 1;
-        }
-    }
-    const command = std.mem.trim(u8, out[0..n], " ");
+    // control characters are dropped. That includes the C1 controls, which
+    // a terminal can read as the start of an escape sequence.
+    const clean = try text_mod.sanitize(arena, args.command, false);
+    const command = std.mem.trim(u8, clean, " ");
     if (command.len == 0) return null;
     return command;
 }

@@ -64,6 +64,23 @@ piping command line needs bash 4.4 or newer.
 Without this line, sual still works as a typed command, but it is a chat
 only: it shows no proposed commands, because it has no way to place one.
 
+### tmux and other multiplexers
+
+Every shell must load the line itself. A new tmux pane is a login shell by
+default. A login shell reads `~/.bash_profile` (or `~/.profile`), not
+`~/.bashrc`. So make sure `~/.bash_profile` loads `~/.bashrc`:
+
+```bash
+[[ -f ~/.bashrc ]] && . ~/.bashrc
+```
+
+The same holds for herdr and for any program that starts a shell for you.
+
+A shell that did not load the line still inherits `SUAL_SHELL_PID` and
+`SUAL_STATE_DIR` from the shell that started tmux. sual checks that the
+shell they name is the one it runs in. If it is not, sual shows no
+proposed commands and prints a note that says why.
+
 ## API key and config
 
 sual needs a Groq API key. It reads the key from two places. The
@@ -166,7 +183,9 @@ history.
 
 The hooks keep their files in `$XDG_RUNTIME_DIR/sual-$UID`, or in
 `/tmp/sual-$UID` when `XDG_RUNTIME_DIR` is not set. The directory is
-private to you. The hooks leave an existing `PROMPT_COMMAND` and `PS0` in
+private to you. If the directory goes away while a shell is still open, as
+`$XDG_RUNTIME_DIR` does at logout under a tmux server that lives on, sual
+makes it again. The hooks leave an existing `PROMPT_COMMAND` and `PS0` in
 place.
 
 ## Limits
@@ -202,6 +221,14 @@ mock server in place of Groq. They press keys, then check the screen, the
 shell history, and the requests the server received. They cover the key
 binding, the typed form, pipes, follow-ups, errors, a stopped request,
 `SIGTERM`, the bottom of the screen, small screens, and a resize.
+
+The tests named `tmux_*` run the same way inside tmux. Each starts a tmux
+server of its own, sends keys to a pane with `send-keys`, and reads the pane
+with `capture-pane`. They cover the key binding, the typed form, pipes, a
+split pane, a pane that inherits the settings of the shell that started
+tmux, a login-shell pane that did not load the integration, a state
+directory that was removed, and tmux's extended keys. They are skipped when
+tmux is not installed.
 
 | File | Contents |
 | --- | --- |
