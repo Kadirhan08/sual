@@ -1,4 +1,4 @@
-//! The UI: a few lines below the prompt, erased when the interaction ends.
+//! The UI: a small box below the prompt, erased when the interaction ends.
 //!
 //! The region starts on the line the cursor is on when sual starts. Every
 //! redraw moves back to the top of the region, clears to the end of the
@@ -23,13 +23,11 @@ pub const Outcome = union(enum) {
 pub const Options = struct {
     /// How many lines of the answer are shown.
     answer_lines: usize,
+    look: Look = .{},
 };
 
 const max_proposal_rows = 6;
 
-const dim = "\x1b[2m";
-const bold = "\x1b[1m";
-const red = "\x1b[31m";
 const reset = "\x1b[0m";
 const hide_cursor = "\x1b[?25l";
 const show_cursor = "\x1b[?25h";
@@ -113,6 +111,89 @@ pub const Editor = struct {
     }
 };
 
+/// How the region is drawn.
+pub const Look = struct {
+    /// Use colors.
+    color: bool = true,
+    /// Draw the box with box-drawing characters. When false, the box is
+    /// plain ASCII, for terminals that are not UTF-8.
+    unicode: bool = true,
+};
+
+const Glyphs = struct {
+    top_left: []const u8,
+    top_right: []const u8,
+    bottom_left: []const u8,
+    bottom_right: []const u8,
+    tee_left: []const u8,
+    tee_right: []const u8,
+    horizontal: []const u8,
+    vertical: []const u8,
+    /// Marks the selected command.
+    marker: []const u8,
+    spinner: []const []const u8,
+
+    const unicode: Glyphs = .{
+        .top_left = "╭",
+        .top_right = "╮",
+        .bottom_left = "╰",
+        .bottom_right = "╯",
+        .tee_left = "├",
+        .tee_right = "┤",
+        .horizontal = "─",
+        .vertical = "│",
+        .marker = "❯",
+        .spinner = &.{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" },
+    };
+
+    const ascii: Glyphs = .{
+        .top_left = "+",
+        .top_right = "+",
+        .bottom_left = "+",
+        .bottom_right = "+",
+        .tee_left = "+",
+        .tee_right = "+",
+        .horizontal = "-",
+        .vertical = "|",
+        .marker = ">",
+        .spinner = &.{ "|", "/", "-", "\\" },
+    };
+};
+
+/// The style of each part of the region. Only the 16 basic colors are
+/// used, so the region follows the theme of the terminal.
+const Palette = struct {
+    border: []const u8 = "",
+    brand: []const u8 = "",
+    question: []const u8 = "",
+    prompt: []const u8 = "",
+    command: []const u8 = "",
+    selected: []const u8 = "",
+    spinner: []const u8 = "",
+    failure: []const u8 = "",
+    hint: []const u8 = "",
+
+    const plain: Palette = .{};
+
+    const colors: Palette = .{
+        .border = "\x1b[36m",
+        .brand = "\x1b[1;96m",
+        .question = "\x1b[1m",
+        .prompt = "\x1b[1;95m",
+        .command = "\x1b[32m",
+        .selected = "\x1b[1;92m",
+        .spinner = "\x1b[93m",
+        .failure = "\x1b[91m",
+        .hint = "\x1b[2m",
+    };
+};
+
+/// A piece of a row, in one style.
+const Span = struct {
+    style: []const u8 = "",
+    text: []const u8,
+};
+
 /// One drawn frame: the bytes to write, and where things ended up.
 pub const Frame = struct {
     gpa: Allocator,
@@ -123,15 +204,16 @@ pub const Frame = struct {
     cursor_col: usize = 0,
     cursor_visible: bool = true,
 
-    fn row(f: *Frame, style: []const u8, parts: []const []const u8) Allocator.Error!void {
+    fn row(f: *Frame, spans: []const Span) Allocator.Error!void {
         if (f.widths.items.len > 0) try f.bytes.appendSlice(f.gpa, "\r\n");
         var w: usize = 0;
-        try f.bytes.appendSlice(f.gpa, style);
-        for (parts) |part| {
-            try f.bytes.appendSlice(f.gpa, part);
-            w += text.width(part);
+        for (spans) |span| {
+            if (span.text.len == 0) continue;
+            if (span.style.len > 0) try f.bytes.appendSlice(f.gpa, span.style);
+            try f.bytes.appendSlice(f.gpa, span.text);
+            if (span.style.len > 0) try f.bytes.appendSlice(f.gpa, reset);
+            w += text.width(span.text);
         }
-        if (style.len > 0) try f.bytes.appendSlice(f.gpa, reset);
         try f.widths.append(f.gpa, w);
     }
 
@@ -139,6 +221,13 @@ pub const Frame = struct {
         return f.widths.items.len;
     }
 };
+
+/// `glyph`, `n` times.
+fn repeat(gpa: Allocator, glyph: []const u8, n: usize) Allocator.Error![]const u8 {
+    const out = try gpa.alloc(u8, glyph.len * n);
+    for (0..n) |i| @memcpy(out[i * glyph.len ..][0..glyph.len], glyph);
+    return out;
+}
 
 const State = enum {
     /// Waiting for the user to type a question.
@@ -161,39 +250,54 @@ pub const View = struct {
     failure: ?[]const u8 = null,
     tick: usize = 0,
     answer_lines: usize = 6,
+    look: Look = .{},
 
     /// Builds the frame for a terminal of `cols` by `term_rows`.
+    ///
+    /// The frame is a box. The top border holds the question, and the
+    /// bottom border holds the key hints:
+    ///
+    ///     ╭─ sual ─ ? largest files? ──────────╮
+    ///     │ Sort by size.                      │
+    ///     │ ❯ ls -lS                           │
+    ///     ├────────────────────────────────────┤
+    ///     │ ?                                  │
+    ///     ╰─ enter: use command   esc: quit ───╯
     pub fn frame(v: *const View, gpa: Allocator, cols: usize, term_rows: usize) Allocator.Error!Frame {
         var f: Frame = .{ .gpa = gpa };
+        const g: Glyphs = if (v.look.unicode) .unicode else .ascii;
+        const p: Palette = if (v.look.color) .colors else .plain;
         // The last column stays free, so no terminal wraps a row by itself.
         const w = @max(cols, 12) - 1;
+        // A border and a space on each side.
+        const inner = w - 4;
         const budget = @max(term_rows, 4) - 1;
-
-        const first_question = v.state == .asking and v.question.len == 0 and v.failure == null;
         const has_input = v.state != .waiting;
 
         // The body: the error, or the last lines of the answer.
         var body: []const []const u8 = &.{};
         var body_style: []const u8 = "";
+        var spinning = false;
         if (v.failure) |failure| {
             const clean = try text.sanitize(gpa, failure, true);
             const message = try std.fmt.allocPrint(gpa, "error: {s}", .{clean});
-            body = try text.wrap(gpa, message, w);
-            body_style = red;
+            body = try text.wrap(gpa, message, inner);
+            body_style = p.failure;
         } else if (v.answer.items.len > 0) {
             const clean = try text.sanitize(gpa, std.mem.trim(u8, v.answer.items, " \t\r\n"), true);
-            body = try text.wrap(gpa, clean, w);
+            body = try text.wrap(gpa, clean, inner);
         } else if (v.state == .waiting and v.proposals.items.len == 0) {
-            const dots = [_][]const u8{ "thinking", "thinking.", "thinking..", "thinking..." };
-            body = try gpa.dupe([]const u8, &.{dots[(v.tick / 6) % dots.len]});
-            body_style = dim;
+            // One column for the spinner and one for the space after it.
+            body = try gpa.dupe([]const u8, &.{text.fit("thinking", inner - 2)});
+            body_style = p.hint;
+            spinning = true;
         } else if (v.state == .answered and v.proposals.items.len == 0) {
-            body = try gpa.dupe([]const u8, &.{"(no answer)"});
-            body_style = dim;
+            body = try gpa.dupe([]const u8, &.{text.fit("(no answer)", inner)});
+            body_style = p.hint;
         }
 
         // Fit the rows into the screen. The answer shrinks first.
-        const fixed: usize = @as(usize, if (first_question) 0 else 1) + @intFromBool(has_input) + 1;
+        const fixed: usize = 2 + @as(usize, @intFromBool(has_input));
         const room = budget -| fixed;
         var proposal_rows = @min(v.proposals.items.len, max_proposal_rows);
         var body_rows = @min(body.len, v.answer_lines);
@@ -201,60 +305,151 @@ pub const View = struct {
             body_rows = @min(body_rows, @max(room -| proposal_rows, @min(room, 1)));
             proposal_rows = @min(proposal_rows, room -| body_rows);
         }
+        // A line above the input, when there is something to set apart and
+        // a row to spare.
+        const content_rows = body_rows + proposal_rows;
+        const divider = has_input and content_rows > 0 and content_rows < room;
 
-        if (!first_question) {
-            const question = try text.sanitize(gpa, v.question, false);
-            try f.row(dim, &.{ "? ", text.fit(question, w - 2) });
+        const spaces = try repeat(gpa, " ", inner);
+        const left: Span = .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, "{s} ", .{g.vertical}) };
+        const right: Span = .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, " {s}", .{g.vertical}) };
+
+        // The top border, with the name and the question in it.
+        {
+            const title_room = w - 6;
+            var used: usize = 0;
+            var spans: std.ArrayList(Span) = .empty;
+            try spans.append(gpa, .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, "{s}{s} ", .{ g.top_left, g.horizontal }) });
+            if (v.question.len == 0 or title_room >= 24) {
+                try spans.append(gpa, .{ .style = p.brand, .text = "sual" });
+                used += 4;
+            }
+            if (v.question.len > 0) {
+                if (used > 0) {
+                    try spans.append(gpa, .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, " {s} ", .{g.horizontal}) });
+                    used += 3;
+                }
+                const question = text.fit(try text.sanitize(gpa, v.question, false), title_room - used - 2);
+                try spans.append(gpa, .{ .style = p.prompt, .text = "? " });
+                try spans.append(gpa, .{ .style = p.question, .text = question });
+                used += 2 + text.width(question);
+            }
+            try spans.append(gpa, .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, " {s}{s}", .{
+                try repeat(gpa, g.horizontal, w - 5 - used),
+                g.top_right,
+            }) });
+            try f.row(spans.items);
         }
 
         // An error shows its start. An answer shows its end.
         const body_start = if (v.failure != null) 0 else body.len - body_rows;
         for (body[body_start..][0..body_rows]) |line| {
-            try f.row(body_style, &.{line});
+            if (spinning) {
+                const spin = g.spinner[(v.tick / 2) % g.spinner.len];
+                const used = text.width(spin) + 1 + text.width(line);
+                try f.row(&.{
+                    left,
+                    .{ .style = p.spinner, .text = spin },
+                    .{ .text = " " },
+                    .{ .style = body_style, .text = line },
+                    .{ .text = spaces[0 .. inner - used] },
+                    right,
+                });
+            } else {
+                try f.row(&.{
+                    left,
+                    .{ .style = body_style, .text = line },
+                    .{ .text = spaces[0 .. inner - text.width(line)] },
+                    right,
+                });
+            }
         }
 
         const first_proposal = if (v.selected >= proposal_rows) v.selected + 1 - proposal_rows else 0;
         for (first_proposal..first_proposal + proposal_rows) |i| {
             const command = v.proposals.items[i];
-            const fits = text.width(command) <= w - 2;
-            const shown = if (fits) command else text.fit(command, w - 5);
+            const fits = text.width(command) <= inner - 2;
+            const shown = if (fits) command else text.fit(command, inner - 5);
             const tail: []const u8 = if (fits) "" else "...";
-            if (i == v.selected and has_input) {
-                try f.row(bold, &.{ "> ", shown, tail });
-            } else {
-                try f.row("", &.{ "  ", shown, tail });
-            }
+            const is_selected = i == v.selected and has_input;
+            const style = if (is_selected) p.selected else p.command;
+            try f.row(&.{
+                left,
+                .{ .style = style, .text = if (is_selected) g.marker else " " },
+                .{ .text = " " },
+                .{ .style = style, .text = shown },
+                .{ .style = style, .text = tail },
+                .{ .text = spaces[0 .. inner - 2 - text.width(shown) - tail.len] },
+                right,
+            });
+        }
+
+        if (divider) {
+            try f.row(&.{.{ .style = p.border, .text = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{
+                g.tee_left,
+                try repeat(gpa, g.horizontal, w - 2),
+                g.tee_right,
+            }) }});
         }
 
         if (has_input) {
-            const avail = w - 2;
+            const avail = inner - 2;
             const before = v.editor.buf.items[0..v.editor.cursor];
             const after = v.editor.buf.items[v.editor.cursor..];
             // Scroll sideways when the text before the cursor is too long.
             const shown_before = if (text.width(before) < avail) before else text.fitEnd(before, avail - 1);
             const shown_after = text.fit(after, avail - text.width(shown_before));
-            try f.row("", &.{ "? ", shown_before, shown_after });
+            try f.row(&.{
+                left,
+                .{ .style = p.prompt, .text = "? " },
+                .{ .text = shown_before },
+                .{ .text = shown_after },
+                .{ .text = spaces[0 .. avail - text.width(shown_before) - text.width(shown_after)] },
+                right,
+            });
             f.cursor_row = f.rows() - 1;
-            f.cursor_col = 2 + text.width(shown_before);
+            f.cursor_col = 4 + text.width(shown_before);
         }
 
-        var hint: std.ArrayList(u8) = .empty;
-        if (v.proposals.items.len > proposal_rows and proposal_rows > 0) {
-            try hint.print(gpa, "[{d}/{d}] ", .{ v.selected + 1, v.proposals.items.len });
-        }
-        try hint.appendSlice(gpa, switch (v.state) {
-            .waiting => "esc: stop",
-            .asking => "enter: ask   esc: quit",
+        // The bottom border, with the key hints in it. When they do not
+        // all fit, the ones in the middle go first.
+        const hints: []const []const u8 = switch (v.state) {
+            .waiting => &.{"esc: stop"},
+            .asking => &.{ "enter: ask", "esc: quit" },
             .answered => if (!v.editor.isBlank())
-                "enter: ask   esc: quit"
+                &.{ "enter: ask", "esc: quit" }
             else if (v.proposals.items.len > 1)
-                "enter: use command   up/down: select   type: follow up   esc: quit"
+                &.{ "enter: use command", "up/down: select", "type: follow up", "esc: quit" }
             else if (v.proposals.items.len == 1)
-                "enter: use command   type: follow up   esc: quit"
+                &.{ "enter: use command", "type: follow up", "esc: quit" }
             else
-                "type: follow up   esc: quit",
+                &.{ "type: follow up", "esc: quit" },
+        };
+        var hint: std.ArrayList(u8) = .empty;
+        var dropped: usize = 0;
+        while (true) : (dropped += 1) {
+            hint.clearRetainingCapacity();
+            if (v.proposals.items.len > proposal_rows and proposal_rows > 0) {
+                try hint.print(gpa, "[{d}/{d}] ", .{ v.selected + 1, v.proposals.items.len });
+            }
+            // The first and the last hint always stay.
+            const kept = hints.len -| dropped;
+            for (hints, 0..) |item, i| {
+                if (i >= @max(kept, 2) - 1 and i + 1 < hints.len) continue;
+                if (i > 0) try hint.appendSlice(gpa, "   ");
+                try hint.appendSlice(gpa, item);
+            }
+            if (text.width(hint.items) <= w - 6 or kept <= 2) break;
+        }
+        const shown_hint = text.fit(hint.items, w - 6);
+        try f.row(&.{
+            .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, "{s}{s} ", .{ g.bottom_left, g.horizontal }) },
+            .{ .style = p.hint, .text = shown_hint },
+            .{ .style = p.border, .text = try std.fmt.allocPrint(gpa, " {s}{s}", .{
+                try repeat(gpa, g.horizontal, w - 5 - text.width(shown_hint)),
+                g.bottom_right,
+            }) },
         });
-        try f.row(dim, &.{text.fit(hint.items, w)});
 
         if (!has_input) {
             f.cursor_row = f.rows() - 1;
@@ -288,7 +483,7 @@ pub const Ui = struct {
             .frame_arena = .init(gpa),
             .tty = tty,
             .session = session,
-            .view = .{ .answer_lines = options.answer_lines },
+            .view = .{ .answer_lines = options.answer_lines, .look = options.look },
         };
     }
 
@@ -316,8 +511,8 @@ pub const Ui = struct {
             const key = ui.tty.readKey(if (ui.view.state == .waiting) 50 else 250) orelse {
                 if (ui.view.state == .waiting) {
                     ui.view.tick += 1;
-                    // Keep the "thinking" line moving.
-                    if (ui.view.answer.items.len == 0 and ui.view.tick % 6 == 0) ui.needs_draw = true;
+                    // Keep the spinner moving.
+                    if (ui.view.answer.items.len == 0 and ui.view.tick % 2 == 0) ui.needs_draw = true;
                 }
                 continue;
             };
@@ -518,13 +713,17 @@ test "frame for the first question" {
     const gpa = arena_state.allocator();
     var v: View = .{};
     try v.editor.set(gpa, "how do I");
-    const f = try v.frame(gpa, 80, 24);
+    const f = try v.frame(gpa, 41, 24);
     const rows = try plainRows(gpa, &f);
-    try testing.expectEqual(@as(usize, 2), rows.len);
-    try testing.expectEqualStrings("? how do I", rows[0]);
-    try testing.expectEqualStrings("enter: ask   esc: quit", rows[1]);
-    try testing.expectEqual(@as(usize, 0), f.cursor_row);
-    try testing.expectEqual(@as(usize, 10), f.cursor_col);
+    const expected = [_][]const u8{
+        "╭─ sual ───────────────────────────────╮",
+        "│ ? how do I                           │",
+        "╰─ enter: ask   esc: quit ─────────────╯",
+    };
+    try testing.expectEqual(expected.len, rows.len);
+    for (expected, rows) |e, r| try testing.expectEqualStrings(e, r);
+    try testing.expectEqual(@as(usize, 1), f.cursor_row);
+    try testing.expectEqual(@as(usize, 12), f.cursor_col);
 }
 
 test "frame with an answer and proposals" {
@@ -535,23 +734,45 @@ test "frame with an answer and proposals" {
     try v.answer.appendSlice(gpa, "line one\nline two\nline three\x1b[2J\n");
     try v.proposals.append(gpa, "du -ah . | sort -rh | head");
     try v.proposals.append(gpa, "ls -lS");
-    const f = try v.frame(gpa, 80, 24);
+    const f = try v.frame(gpa, 41, 24);
     const rows = try plainRows(gpa, &f);
     const expected = [_][]const u8{
-        "? largest files?",
-        "line two",
-        "line three[2J",
-        "  du -ah . | sort -rh | head",
-        "> ls -lS",
-        "? ",
-        "enter: use command   up/down: select   type: follow up   esc: quit",
+        "╭─ sual ─ ? largest files? ────────────╮",
+        "│ line two                             │",
+        "│ line three[2J                        │",
+        "│   du -ah . | sort -rh | head         │",
+        "│ ❯ ls -lS                             │",
+        "├──────────────────────────────────────┤",
+        "│ ?                                    │",
+        "╰─ enter: use command   esc: quit ─────╯",
     };
     try testing.expectEqual(expected.len, rows.len);
     for (expected, rows) |e, r| try testing.expectEqualStrings(e, r);
-    try testing.expectEqual(@as(usize, 5), f.cursor_row);
-    try testing.expectEqual(@as(usize, 2), f.cursor_col);
+    try testing.expectEqual(@as(usize, 6), f.cursor_row);
+    try testing.expectEqual(@as(usize, 4), f.cursor_col);
+    // Every row is as wide as the box.
+    for (f.widths.items) |w| try testing.expectEqual(@as(usize, 40), w);
     // The model's escape sequence did not reach the terminal as one.
     try testing.expect(std.mem.indexOf(u8, f.bytes.items, "\x1b[2J") == null);
+}
+
+test "frame in plain ASCII without colors" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    var v: View = .{ .state = .answered, .question = "q", .look = .{ .color = false, .unicode = false } };
+    try v.answer.appendSlice(gpa, "an answer");
+    try v.proposals.append(gpa, "ls");
+    const f = try v.frame(gpa, 31, 24);
+    const expected =
+        "+- sual - ? q ---------------+\r\n" ++
+        "| an answer                  |\r\n" ++
+        "| > ls                       |\r\n" ++
+        "+----------------------------+\r\n" ++
+        "| ?                          |\r\n" ++
+        "+- enter: use command   esc -+";
+    // No escape sequences, and no bytes outside ASCII.
+    try testing.expectEqualStrings(expected, f.bytes.items);
 }
 
 test "rows never exceed the terminal" {
@@ -567,8 +788,8 @@ test "rows never exceed the terminal" {
     for (sizes) |size| {
         const f = try v.frame(gpa, size[0], size[1]);
         try testing.expect(f.rows() <= @max(size[1], 4) - 1);
-        for (f.widths.items) |w| try testing.expect(w < @max(size[0], 12));
-        try testing.expect(f.cursor_col < @max(size[0], 12));
+        for (f.widths.items) |w| try testing.expectEqual(@max(size[0], 12) - 1, w);
+        try testing.expect(f.cursor_col < @max(size[0], 12) - 2);
         try testing.expect(f.cursor_row < f.rows());
     }
 
@@ -577,13 +798,13 @@ test "rows never exceed the terminal" {
     // The selected proposal is visible, and long commands are cut.
     var selected_rows: usize = 0;
     for (rows) |r| {
-        if (std.mem.startsWith(u8, r, "> ")) {
+        if (std.mem.startsWith(u8, r, "│ ❯ ")) {
             selected_rows += 1;
-            try testing.expect(std.mem.endsWith(u8, r, "..."));
+            try testing.expect(std.mem.endsWith(u8, r, "... │"));
         }
     }
     try testing.expectEqual(@as(usize, 1), selected_rows);
-    try testing.expect(std.mem.startsWith(u8, rows[rows.len - 1], "[9/9] "));
+    try testing.expect(std.mem.startsWith(u8, rows[rows.len - 1], "╰─ [9/9] "));
 }
 
 test "frame while waiting and after an error" {
@@ -591,18 +812,39 @@ test "frame while waiting and after an error" {
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
     var v: View = .{ .state = .waiting, .question = "q" };
-    var f = try v.frame(gpa, 80, 24);
+    var f = try v.frame(gpa, 41, 24);
     var rows = try plainRows(gpa, &f);
-    try testing.expectEqualStrings("? q", rows[0]);
-    try testing.expectEqualStrings("thinking", rows[1]);
-    try testing.expectEqualStrings("esc: stop", rows[2]);
+    try testing.expectEqualStrings("╭─ sual ─ ? q ─────────────────────────╮", rows[0]);
+    try testing.expectEqualStrings("│ ⠋ thinking                           │", rows[1]);
+    try testing.expectEqualStrings("╰─ esc: stop ──────────────────────────╯", rows[2]);
     try testing.expect(!f.cursor_visible);
+
+    // The spinner moves.
+    v.tick = 2;
+    f = try v.frame(gpa, 41, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expectEqualStrings("│ ⠙ thinking                           │", rows[1]);
 
     v.state = .answered;
     v.failure = "the API key was rejected (401): Invalid API Key";
     try v.editor.set(gpa, "q");
-    f = try v.frame(gpa, 80, 24);
+    f = try v.frame(gpa, 41, 24);
     rows = try plainRows(gpa, &f);
-    try testing.expectEqualStrings("error: the API key was rejected (401): Invalid API Key", rows[1]);
-    try testing.expectEqualStrings("? q", rows[2]);
+    try testing.expectEqualStrings("│ error: the API key was rejected      │", rows[1]);
+    try testing.expectEqualStrings("│ (401): Invalid API Key               │", rows[2]);
+    try testing.expectEqualStrings("│ ? q                                  │", rows[4]);
+}
+
+test "narrow terminals do not overflow" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    for ([_]usize{ 1, 12, 13, 14, 15, 16, 20 }) |cols| {
+        var waiting: View = .{ .state = .waiting, .question = "q" };
+        var f = try waiting.frame(gpa, cols, 24);
+        for (f.widths.items) |w| try testing.expectEqual(@max(cols, 12) - 1, w);
+        var empty: View = .{ .state = .answered, .question = "q" };
+        f = try empty.frame(gpa, cols, 24);
+        for (f.widths.items) |w| try testing.expectEqual(@max(cols, 12) - 1, w);
+    }
 }
