@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const version = "0.1.0";
+/// The version lives in build.zig.zon only.
+const version = @import("build.zig.zon").version;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
