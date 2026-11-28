@@ -22,13 +22,23 @@ pub const Result = struct {
     redacted: usize,
 };
 
+/// The longest run of lines that block mode replaces. A 4096-bit RSA key
+/// has about 50.
+const max_private_key_lines = 200;
+
+/// A kept line, and how many secrets were replaced in it.
+const Line = struct {
+    text: []u8,
+    redacted: usize,
+};
+
 pub const Trimmer = struct {
     gpa: Allocator,
     keep: usize,
     max_bytes: usize,
-    head: std.ArrayList([]u8) = .empty,
+    head: std.ArrayList(Line) = .empty,
     /// Ring buffer of the last `keep` lines seen after the head filled up.
-    tail: [][]u8 = &.{},
+    tail: []Line = &.{},
     tail_len: usize = 0,
     tail_next: usize = 0,
     total_lines: usize = 0,
@@ -36,19 +46,19 @@ pub const Trimmer = struct {
     current: std.ArrayList(u8) = .empty,
     current_cut: usize = 0,
     current_started: bool = false,
-    redacted: usize = 0,
-    /// Inside a PEM private key block. Its lines are replaced.
+    /// Inside a PEM private key block. Its body lines are replaced.
     in_private_key: bool = false,
+    private_key_lines: usize = 0,
 
     pub fn init(gpa: Allocator, keep: usize, max_bytes: usize) Allocator.Error!Trimmer {
         std.debug.assert(keep > 0);
-        return .{ .gpa = gpa, .keep = keep, .max_bytes = max_bytes, .tail = try gpa.alloc([]u8, keep) };
+        return .{ .gpa = gpa, .keep = keep, .max_bytes = max_bytes, .tail = try gpa.alloc(Line, keep) };
     }
 
     pub fn deinit(t: *Trimmer) void {
-        for (t.head.items) |line| t.gpa.free(line);
+        for (t.head.items) |line| t.gpa.free(line.text);
         t.head.deinit(t.gpa);
-        for (0..t.tail_len) |i| t.gpa.free(t.tail[i]);
+        for (0..t.tail_len) |i| t.gpa.free(t.tail[i].text);
         t.gpa.free(t.tail);
         t.current.deinit(t.gpa);
         t.* = undefined;
@@ -80,12 +90,12 @@ pub const Trimmer = struct {
         t.total_lines += 1;
 
         if (t.head.items.len < t.keep) {
-            errdefer t.gpa.free(line);
+            errdefer t.gpa.free(line.text);
             try t.head.append(t.gpa, line);
             return;
         }
         if (t.tail_len == t.keep) {
-            t.gpa.free(t.tail[t.tail_next]);
+            t.gpa.free(t.tail[t.tail_next].text);
         } else {
             t.tail_len += 1;
         }
@@ -94,24 +104,27 @@ pub const Trimmer = struct {
     }
 
     /// Takes ownership of `clean` and returns the line to keep.
-    fn redactLine(t: *Trimmer, clean: []u8) Allocator.Error![]u8 {
+    fn redactLine(t: *Trimmer, clean: []u8) Allocator.Error!Line {
+        defer t.gpa.free(clean);
         if (t.in_private_key) {
             if (redact.isPemEnd(clean)) {
                 t.in_private_key = false;
-                return clean;
+            } else if (redact.isPemBodyLine(clean) and t.private_key_lines < max_private_key_lines) {
+                t.private_key_lines += 1;
+                return .{ .text = try t.gpa.dupe(u8, redact.marker), .redacted = 0 };
+            } else {
+                // Not a key body after all, or far too long for one.
+                t.in_private_key = false;
             }
-            t.gpa.free(clean);
-            return t.gpa.dupe(u8, redact.marker);
         }
-        if (redact.isPrivateKeyBegin(clean)) {
-            t.in_private_key = true;
-            t.redacted += 1;
-            return clean;
-        }
-        defer t.gpa.free(clean);
         const r = try redact.line(t.gpa, clean);
-        t.redacted += r.count;
-        return r.text;
+        var count = r.count;
+        if (redact.startsPrivateKeyBlock(clean)) {
+            t.in_private_key = true;
+            t.private_key_lines = 0;
+            count += 1;
+        }
+        return .{ .text = r.text, .redacted = count };
     }
 
     /// Returns the trimmed text. The caller owns `text`.
@@ -120,7 +133,7 @@ pub const Trimmer = struct {
         if (t.current_started) try t.endLine();
 
         // The kept lines in order: the head, then the tail.
-        var kept: std.ArrayList([]const u8) = .empty;
+        var kept: std.ArrayList(Line) = .empty;
         defer kept.deinit(t.gpa);
         try kept.appendSlice(t.gpa, t.head.items);
         const start = if (t.tail_len == t.keep) t.tail_next else 0;
@@ -134,30 +147,51 @@ pub const Trimmer = struct {
         // Within `max_bytes`: lines from the start fill up to half of it,
         // and lines from the end take what is left.
         var total: usize = 0;
-        for (kept.items) |line| total += line.len + 1;
+        for (kept.items) |line| total += line.text.len + 1;
         var first_n = max_first;
         var last_n = kept.items.len - max_first;
+        // A line too long for the budget on its own is cut, not dropped.
+        var first_cut: ?[]u8 = null;
+        defer if (first_cut) |c| t.gpa.free(c);
+        var last_cut: ?[]u8 = null;
+        defer if (last_cut) |c| t.gpa.free(c);
         if (total > t.max_bytes) {
             var used: usize = 0;
             first_n = 0;
             last_n = 0;
-            while (first_n < max_first and used + kept.items[first_n].len + 1 <= t.max_bytes / 2) {
-                used += kept.items[first_n].len + 1;
+            while (first_n < max_first and used + kept.items[first_n].text.len + 1 <= t.max_bytes / 2) {
+                used += kept.items[first_n].text.len + 1;
                 first_n += 1;
+            }
+            if (first_n == 0 and max_first > 0) {
+                first_cut = try cutToFit(t.gpa, kept.items[0].text, t.max_bytes / 2);
+                if (first_cut) |c| {
+                    used += c.len + 1;
+                    first_n = 1;
+                }
             }
             while (last_n < @min(max_last, kept.items.len - first_n)) {
                 const line = kept.items[kept.items.len - 1 - last_n];
-                if (used + line.len + 1 > t.max_bytes) break;
-                used += line.len + 1;
+                if (used + line.text.len + 1 > t.max_bytes) break;
+                used += line.text.len + 1;
                 last_n += 1;
+            }
+            if (last_n == 0 and max_last > 0 and kept.items.len > first_n) {
+                last_cut = try cutToFit(t.gpa, kept.items[kept.items.len - 1].text, t.max_bytes - used);
+                if (last_cut != null) last_n = 1;
             }
         }
         const removed = t.total_lines - first_n - last_n;
 
+        // Only secrets in lines that are sent count.
+        var redacted: usize = 0;
+        for (kept.items[0..first_n]) |line| redacted += line.redacted;
+        for (kept.items[kept.items.len - last_n ..]) |line| redacted += line.redacted;
+
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(t.gpa);
-        for (kept.items[0..first_n]) |line| {
-            try out.appendSlice(t.gpa, line);
+        for (kept.items[0..first_n], 0..) |line, i| {
+            try out.appendSlice(t.gpa, if (i == 0 and first_cut != null) first_cut.? else line.text);
             try out.append(t.gpa, '\n');
         }
         if (removed > 0) {
@@ -165,18 +199,33 @@ pub const Trimmer = struct {
             const marker = std.fmt.bufPrint(&buf, "[... {d} lines removed here by sual ...]\n", .{removed}) catch unreachable;
             try out.appendSlice(t.gpa, marker);
         }
-        for (kept.items[kept.items.len - last_n ..]) |line| {
-            try out.appendSlice(t.gpa, line);
+        for (kept.items[kept.items.len - last_n ..], 0..) |line, i| {
+            try out.appendSlice(t.gpa, if (i + 1 == last_n and last_cut != null) last_cut.? else line.text);
             try out.append(t.gpa, '\n');
         }
         return .{
             .text = try out.toOwnedSlice(t.gpa),
             .total_lines = t.total_lines,
             .removed_lines = removed,
-            .redacted = t.redacted,
+            .redacted = redacted,
         };
     }
 };
+
+/// The start of `line`, cut so that it and its newline fit in `budget`
+/// bytes, with a note that says how much was cut. Null when the budget is
+/// too small to say anything useful.
+fn cutToFit(gpa: Allocator, line: []const u8, budget: usize) Allocator.Error!?[]u8 {
+    var note_buf: [48]u8 = undefined;
+    // The note is at most this long, whatever the number.
+    const note_room = " [... 99999999 bytes cut]".len;
+    if (budget < note_room + 64) return null;
+    var keep = @min(line.len, budget - 1 - note_room);
+    // Do not split a UTF-8 sequence.
+    while (keep > 0 and keep < line.len and (line[keep] & 0xc0) == 0x80) keep -= 1;
+    const note = std.fmt.bufPrint(&note_buf, " [... {d} bytes cut]", .{line.len - keep}) catch unreachable;
+    return try std.mem.concat(gpa, u8, &.{ line[0..keep], note });
+}
 
 /// Turns one raw line into plain, valid UTF-8 text:
 /// * a line redrawn with carriage returns keeps only its last state,
@@ -403,4 +452,66 @@ test "secrets are redacted and counted" {
         \\
     , r.text);
     try testing.expectEqual(@as(usize, 2), r.redacted);
+}
+
+test "a line longer than the byte limit is cut, not dropped" {
+    const input = try testing.allocator.alloc(u8, 3001);
+    defer testing.allocator.free(input);
+    @memset(input, 'y');
+    input[3000] = '\n';
+    const r = try trimAllBytes(200, 1024, input, 500);
+    defer testing.allocator.free(r.text);
+    try testing.expect(r.text.len <= 1024);
+    try testing.expect(std.mem.startsWith(u8, r.text, "yyyy"));
+    try testing.expect(std.mem.indexOf(u8, r.text, " bytes cut]\n") != null);
+    try testing.expectEqual(@as(usize, 0), r.removed_lines);
+
+    // Two long lines: the first and the last are each cut.
+    const two = try testing.allocator.alloc(u8, 6002);
+    defer testing.allocator.free(two);
+    @memset(two, 'z');
+    two[3000] = '\n';
+    two[6001] = '\n';
+    const r2 = try trimAllBytes(200, 2048, two, 700);
+    defer testing.allocator.free(r2.text);
+    try testing.expect(r2.text.len <= 2048);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r2.text, "bytes cut]"));
+}
+
+test "a private key stored on one line, as in a service-account file" {
+    const input =
+        \\{"type": "service_account",
+        \\"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n-----END PRIVATE KEY-----\\n",
+        \\"client_email": "x@y.iam.gserviceaccount.com"}
+        \\
+    ;
+    const r = try trimAll(200, input, 9);
+    defer testing.allocator.free(r.text);
+    try testing.expect(std.mem.indexOf(u8, r.text, "MIIEvQ") == null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "x@y.iam.gserviceaccount.com") != null);
+    try testing.expectEqual(@as(usize, 1), r.redacted);
+}
+
+test "block mode ends at a line that is not a key body" {
+    const input =
+        \\notes.txt:-----BEGIN PRIVATE KEY-----
+        \\notes.txt:12: see the docs
+        \\other line
+        \\
+    ;
+    const r = try trimAll(200, input, 9);
+    defer testing.allocator.free(r.text);
+    try testing.expectEqualStrings(input, r.text);
+}
+
+test "secrets in lines that are cut are not counted" {
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(testing.allocator);
+    try input.appendSlice(testing.allocator, "a\n");
+    for (0..10) |_| try input.appendSlice(testing.allocator, "TOKEN=abcdefgh\n");
+    try input.appendSlice(testing.allocator, "z\n");
+    const r = try trimAll(1, input.items, 4);
+    defer testing.allocator.free(r.text);
+    try testing.expectEqualStrings("a\n[... 10 lines removed here by sual ...]\nz\n", r.text);
+    try testing.expectEqual(@as(usize, 0), r.redacted);
 }

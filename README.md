@@ -125,7 +125,7 @@ context = on
 | `model` | The model ID. The model is a preview on Groq, so the ID may change. |
 | `thinking` | The thinking effort: `off`, `low`, `medium`, `high`, or `default`. Thinking is never shown. |
 | `pipe_lines` | Piped input keeps this many lines from the start and this many from the end. |
-| `pipe_bytes` | Piped input is cut to at most this many bytes, at least 1024. |
+| `pipe_bytes` | Piped input is cut to at most this many bytes, at least 1024. A line too long for it is cut, not dropped. |
 | `answer_lines` | How many lines of the answer are shown before Ctrl+O. |
 | `base_url` | The OpenAI-compatible endpoint. |
 | `context` | `on` or `off`. Whether to tell the model about your session. See [What is sent](#what-is-sent). |
@@ -204,20 +204,30 @@ sual sends your question to `base_url`, with:
 * **Session context**, unless `context = off`: the working directory (your
   home directory is written as `~`), the distribution name from
   `/etc/os-release`, and the command you ran before asking, with its exit
-  status. The last two need the shell integration.
+  status. The last two need the shell integration. The previous command is
+  sent only when it is known to be the last one that ran: a command kept
+  out of history (a leading space with `HISTCONTROL=ignorespace`, a repeat
+  with `ignoredups`) is not sent, and neither is an older one in its place.
+  The exit status is left out when other code runs before sual's hook in
+  `PROMPT_COMMAND`, because `$?` is then that code's status.
 
-Before anything is sent, sual replaces likely secrets with `[REDACTED]`:
+Before anything is sent, the question included, sual replaces likely
+secrets with `[REDACTED]`:
 
 * tokens with a known prefix, such as `gsk_`, `ghp_`, `github_pat_`, `sk-`,
-  `AKIA`, `xoxb-`, `glpat-`, and JSON Web Tokens,
+  `sk_live_`, `AKIA`, `xoxb-`, `glpat-`, and JSON Web Tokens,
 * the value of a key whose name ends in `password`, `secret`, `token`,
   `api_key`, `access_key`, `credentials` and the like, in `KEY=value`,
   `key: value` and JSON forms,
-* the token after `Bearer` or `Basic`,
+* the credentials in an `Authorization` header, whatever the scheme, and
+  the token after `Bearer` or `Basic`,
 * the password in a URL such as `https://user:pass@host`,
-* the body of a PEM private key block.
+* passwords on command lines: `-u user:pass`, `mysql -ppass`,
+  `sshpass -p pass`,
+* PEM private keys, both as a block of lines and stored on one line, as in
+  a service-account JSON file.
 
-The box says how many secrets were replaced. This is a safety net, not a
+The box says how many secrets were replaced in what was sent. This is a safety net, not a
 guarantee: a secret in an unusual shape can still get through, so do not
 pipe files that are mostly secrets.
 
@@ -236,8 +246,10 @@ it with `eval` in the shell itself when you press Enter. It also adds it to
 history.
 
 The `PS0` hook records the command line that is running and the one before
-it, with the exit status of the one before it. The key binding passes the
-previous command and its status to sual directly.
+it, the exit status of the one before it, and whether each of the two was
+saved to history. The key binding passes the previous command and its
+status to sual directly. The hook leaves `$?` as it found it for code that
+runs after it in `PROMPT_COMMAND`.
 
 The hooks keep their files in `$XDG_RUNTIME_DIR/sual-$UID`, or in
 `/tmp/sual-$UID` when `XDG_RUNTIME_DIR` is not set. The directory is
@@ -279,8 +291,9 @@ mock server in place of Groq. They press keys, then check the screen, the
 shell history, and the requests the server received. They cover the key
 binding, the typed form, pipes, follow-ups, errors, a stopped request,
 `SIGTERM`, the bottom of the screen, small screens, a resize, the session
-context, redaction, the byte limit, the config warning, expanding and
-scrolling, and copying.
+context and when it is left out, redaction of piped input and of the
+question, the byte limit, the config warning, `$?` for other prompt code,
+expanding and scrolling, and copying.
 
 The tests named `tmux_*` run the same way inside tmux. Each starts a tmux
 server of its own, sends keys to a pane with `send-keys`, and reads the pane

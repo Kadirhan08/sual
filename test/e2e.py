@@ -856,6 +856,15 @@ def test_config_readable_by_others(ctx):
     term.send(ESC)
     term.wait_gone(HINT)
 
+    # Writable by the group, but not readable by anyone else: no warning.
+    other = ctx.terminal()
+    os.chmod(os.path.join(other.home, ".config", "sual", "config"), 0o620)
+    other.send(CTRL_G)
+    other.wait_text("enter: ask")
+    check("other users can read" not in other.text(), f"a warning for a file nobody else can read:\n{other.text()}")
+    other.send(ESC)
+    other.wait_gone(HINT)
+
 
 def test_expand_and_scroll(ctx):
     """Ctrl+O shows the whole answer. Page Up scrolls back through it."""
@@ -891,6 +900,120 @@ def test_copy(ctx):
     check(expected in term.raw, f"no OSC 52 sequence in {bytes(term.raw)[:200]!r}")
     term.send(ESC)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+
+
+def ask_and_quit(term, typed):
+    """Runs a typed sual, waits for the answer, and quits."""
+    term.send(typed + "\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+
+
+def test_context_first_command(ctx):
+    """In a new shell, no old history line is sent as the last command."""
+    # History from an earlier session, loaded after the rc file runs.
+    term = ctx.terminal(extra_rc='printf "%s\\n" "make old-thing" > "$HISTFILE"\n')
+    ctx.clear_requests()
+    ask_and_quit(term, "sual hello")
+    check("ran last" not in system_prompt(ctx), f"a last command was sent:\n{system_prompt(ctx)}")
+
+
+def test_context_hidden_command(ctx):
+    """A command kept out of history is not paired with another's status."""
+    term = ctx.terminal(extra_rc="HISTCONTROL=ignorespace\n")
+    term.run("(exit 3)")
+    term.run(" (exit 4)")
+    ctx.clear_requests()
+    ask_and_quit(term, "sual why")
+    check("ran last" not in system_prompt(ctx), f"typed form:\n{system_prompt(ctx)}")
+
+    term.run(" (exit 5)")
+    ctx.clear_requests()
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("why\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    check("ran last" not in system_prompt(ctx), f"key binding:\n{system_prompt(ctx)}")
+
+    # A saved command after that is paired again.
+    term.run("(exit 6)")
+    ctx.clear_requests()
+    ask_and_quit(term, "sual why")
+    system = system_prompt(ctx)
+    check("ran last: (exit 6)\n" in system and "status: 6 (failure)" in system, f"after:\n{system}")
+
+
+def test_context_after_picked_command(ctx):
+    """A command picked from a typed sual is the last command, with its status."""
+    term = ctx.terminal()
+    term.send("sual go\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.send(b"\x15" + b"(exit 9)\r")  # Ctrl+U, then a failing command
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+    ctx.clear_requests()
+    ask_and_quit(term, "sual why")
+    system = system_prompt(ctx)
+    check("ran last: (exit 9)\n" in system and "status: 9 (failure)" in system, f"system:\n{system}")
+
+
+def test_context_when_hook_is_not_first(ctx):
+    """With other code before the hook, the status is unknown, not wrong."""
+    term = ctx.terminal()
+    term.run('PROMPT_COMMAND="history -a; $PROMPT_COMMAND"')
+    term.run("false")
+    ctx.clear_requests()
+    ask_and_quit(term, "sual why")
+    system = system_prompt(ctx)
+    check("ran last: false\n" in system, f"no last command:\n{system}")
+    check("exit status" not in system, f"a status was sent:\n{system}")
+
+
+def test_prompt_command_sees_the_status(ctx):
+    """Code after the hook in PROMPT_COMMAND still sees the real $?."""
+    term = ctx.terminal(extra_rc="PROMPT_COMMAND='__seen=$?'\n")
+    term.run("(exit 7)")
+    term.run("echo seen=$__seen", "seen=7")
+    term.run("true")
+    term.run("echo seen=$__seen", "seen=0")
+
+
+def test_question_is_redacted(ctx):
+    """A secret in the question, from the prompt line or typed later, is not sent."""
+    term = ctx.terminal()
+    ctx.clear_requests()
+    term.send('curl -H "Authorization: Bearer abcdefgh12345678" x')
+    term.send(CTRL_G)
+    term.wait_text("enter: use command")
+    flat = term.text().replace("\n", " ").replace("│", "")
+    check("1 secret was replaced" in flat, f"no notice:\n{term.text()}")
+    term.send("and GITHUB_TOKEN=zzzz9999 here\r")
+    term.wait_text("Mock answer 2")
+    term.wait_text("enter: use command")
+    flat = term.text().replace("\n", " ").replace("│", "")
+    check("2 secrets were replaced" in flat, f"the notice did not update:\n{term.text()}")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    sent = json.dumps(ctx.requests())
+    check("abcdefgh12345678" not in sent and "zzzz9999" not in sent, "a secret was sent")
+
+
+def test_private_key_on_one_line(ctx):
+    """A key stored on one line, as in a service-account file, is not sent."""
+    term = ctx.terminal()
+    ctx.clear_requests()
+    line = '{"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANsecretbody\\n-----END PRIVATE KEY-----\\n", "client_email": "x@y.com"}'
+    term.send("printf '%s\\n' '" + line + "' | sual what\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    content = ctx.requests()[-1]["messages"][1]["content"]
+    check("MIIEvQIBADANsecretbody" not in content, f"the key was sent:\n{content}")
+    check("x@y.com" in content, f"the rest was lost:\n{content}")
 
 
 # --- Tests inside tmux -----------------------------------------------------

@@ -183,7 +183,7 @@ fn loadConfig(
             if (config.api_key != null) {
                 if (Io.Dir.cwd().statFile(io, p, .{})) |stat| {
                     const mode = stat.permissions.toMode();
-                    if (mode & 0o077 != 0) {
+                    if (mode & 0o044 != 0) {
                         warning.* = try std.fmt.allocPrint(
                             arena,
                             "other users can read the API key in {s}. Fix it with: chmod 600 {s}",
@@ -309,9 +309,11 @@ const Hooks = struct {
     }
 };
 
-/// The `PS0` hook writes the exit status of the previous command on the
-/// first line, then the output of `history 2`: the previous command line
-/// and the one that is running now.
+/// The `PS0` hook writes `#sual STATUS PREVIOUS_SAVED CURRENT_SAVED` on the
+/// first line, then the output of `history 2`. STATUS is the exit status of the
+/// previous command, or `-`. The two flags say whether the previous command
+/// line and the running one were saved to history. Only when both were is
+/// the first entry of `history 2` the previous command.
 const Record = struct {
     status: ?u8 = null,
     previous: ?[]const u8 = null,
@@ -321,16 +323,28 @@ const Record = struct {
 fn parseRecord(arena: Allocator, raw: []const u8) Allocator.Error!Record {
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
     var status: ?u8 = null;
+    // Without the flags, as from an older integration, the previous
+    // command cannot be checked, so it is not used.
+    var previous_saved = false;
     var entries: std.ArrayList(std.ArrayList(u8)) = .empty;
 
     var first = true;
     while (lines.next()) |line| {
         defer first = false;
-        // A shell that loaded an older integration writes no status line.
-        if (first and !isHistoryEntry(line)) {
-            status = std.fmt.parseInt(u8, std.mem.trim(u8, line, " \t\r"), 10) catch null;
+        if (first and std.mem.startsWith(u8, line, "#sual ")) {
+            var fields = std.mem.tokenizeAny(u8, line["#sual ".len..], " \t\r");
+            const status_text = fields.next() orelse "-";
+            const previous_flag = fields.next() orelse continue;
+            const current_flag = fields.next() orelse continue;
+            // The running line is not in history: `history 2` shows older
+            // lines, and none of them can be trusted.
+            if (!std.mem.eql(u8, current_flag, "1")) return .{};
+            previous_saved = std.mem.eql(u8, previous_flag, "1");
+            status = std.fmt.parseInt(u8, status_text, 10) catch null;
             continue;
         }
+        // The previous build wrote the status alone on the first line.
+        if (first and !isHistoryEntry(line)) continue;
         if (isHistoryEntry(line) or entries.items.len == 0) {
             try entries.append(arena, .empty);
             try entries.items[entries.items.len - 1].appendSlice(arena, stripHistoryNumber(line));
@@ -346,9 +360,10 @@ fn parseRecord(arena: Allocator, raw: []const u8) Allocator.Error!Record {
     // With some history settings, `history` leaves out the line that runs
     // sual. Then the record cannot be matched to it. That line names sual.
     if (std.mem.indexOf(u8, current, "sual") == null) return .{};
+    const previous = if (previous_saved and entries.items.len >= 2) entries.items[entries.items.len - 2].items else null;
     return .{
-        .status = status,
-        .previous = if (entries.items.len >= 2) entries.items[entries.items.len - 2].items else null,
+        .status = if (previous != null) status else null,
+        .previous = previous,
         .current = try text.sanitize(arena, current, true),
     };
 }
@@ -530,7 +545,8 @@ pub fn main(init: std.process.Init) !u8 {
         error.Reported => return 1,
         else => |e| return e,
     };
-    if (config_warning) |w| try notices.append(arena, w);
+    // The path comes from the environment, so it is cleaned for display.
+    if (config_warning) |w| try notices.append(arena, try text.sanitize(arena, w, false));
     const api_key = config.api_key orelse return fail(
         arena,
         "no API key. Set the {s} environment variable, or add `api_key = ...` to {s}",
@@ -576,13 +592,6 @@ pub fn main(init: std.process.Init) !u8 {
         .last_status = if (rec.previous != null) rec.status else null,
     } else null;
 
-    if (redacted > 0) {
-        try notices.append(arena, try std.fmt.allocPrint(arena, "{d} secret{s} replaced with [REDACTED] before sending", .{
-            redacted,
-            if (redacted == 1) " was" else "s were",
-        }));
-    }
-
     var client: chat.Client = try .init(arena, init.gpa, io, config.base_url, api_key);
     defer client.deinit();
 
@@ -592,8 +601,10 @@ pub fn main(init: std.process.Init) !u8 {
         if (ask.widget) return fail(arena, "no terminal to draw on", .{});
         // No terminal: print the answer and leave.
         if (ask.question.len == 0) return fail(arena, "no terminal to ask on. Pass the question as an argument", .{});
+        const question = try redact.text(arena, ask.question, &redacted);
+        if (redacted > 0) try notices.append(arena, try ui_mod.redactedNotice(arena, redacted));
         for (notices.items) |notice| _ = fail(arena, "{s}", .{notice});
-        const first = try prompt.firstUserMessage(arena, ask.question, piped, command_line);
+        const first = try prompt.firstUserMessage(arena, question, piped, command_line);
         return runPlain(arena, &client, .{
             .model = config.model,
             .effort = config.thinking.effort(),
@@ -608,6 +619,7 @@ pub fn main(init: std.process.Init) !u8 {
         .with_tool = can_propose,
     }, try prompt.system(arena, can_propose, context));
     session.piped = piped;
+    session.redacted = redacted;
     session.command_line = command_line;
 
     tty.enterRaw() catch return fail(arena, "cannot use the terminal", .{});
@@ -732,10 +744,32 @@ test "the hooks' record" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const full = try parseRecord(arena, "2\n  500  make test\n  501  make 2>&1 | sual why\n");
+    const full = try parseRecord(arena, "#sual 2 1 1\n  500  make test\n  501  make 2>&1 | sual why\n");
     try testing.expectEqual(@as(?u8, 2), full.status);
     try testing.expectEqualStrings("make test", full.previous.?);
     try testing.expectEqualStrings("make 2>&1 | sual why", full.current.?);
+
+    // The previous line was not saved (a leading space, ignoredups...), so
+    // the entry before this one is an older command. Its status is not
+    // the one recorded.
+    const hidden = try parseRecord(arena, "#sual 4 0 1\n  500  (exit 3)\n  501  sual why\n");
+    try testing.expect(hidden.previous == null and hidden.status == null);
+    try testing.expectEqualStrings("sual why", hidden.current.?);
+
+    // The running line was not saved: nothing in the record is about it.
+    const unsaved = try parseRecord(arena, "#sual 0 1 0\n  500  (exit 3)\n  501  echo sual q\n");
+    try testing.expect(unsaved.current == null and unsaved.previous == null);
+
+    // No status known, as when another hook ran first.
+    const unknown = try parseRecord(arena, "#sual - 1 1\n  500  make\n  501  sual why\n");
+    try testing.expectEqual(@as(?u8, null), unknown.status);
+    try testing.expectEqualStrings("make", unknown.previous.?);
+
+    // The record of a shell with the integration of the previous build:
+    // the status alone. The previous command cannot be checked.
+    const bare = try parseRecord(arena, "2\n  500  make\n  501  sual why\n");
+    try testing.expect(bare.previous == null and bare.status == null);
+    try testing.expectEqualStrings("sual why", bare.current.?);
 
     // An older integration wrote only `history 1`.
     const old = try parseRecord(arena, "  501  ls | sual\n");
@@ -744,13 +778,13 @@ test "the hooks' record" {
     try testing.expectEqualStrings("ls | sual", old.current.?);
 
     // A previous command with two lines, and no status known.
-    const multi = try parseRecord(arena, "\n   10  for f in *; do\necho $f; done\n   11* sual q\n");
+    const multi = try parseRecord(arena, "#sual - 1 1\n   10  for f in *; do\necho $f; done\n   11* sual q\n");
     try testing.expectEqual(@as(?u8, null), multi.status);
     try testing.expectEqualStrings("for f in *; do\necho $f; done", multi.previous.?);
     try testing.expectEqualStrings("sual q", multi.current.?);
 
     // The running line is missing from history: nothing can be trusted.
-    const missing = try parseRecord(arena, "0\n   10  ls\n   11  pwd\n");
+    const missing = try parseRecord(arena, "#sual 0 1 1\n   10  ls\n   11  pwd\n");
     try testing.expect(missing.current == null and missing.previous == null and missing.status == null);
     try testing.expect((try parseRecord(arena, "")).current == null);
 }

@@ -1,16 +1,20 @@
 //! Removes secrets from text before it is sent to the model.
 //!
-//! Piped output and recorded command lines can hold API keys, tokens and
-//! passwords. Each match is replaced with `[REDACTED]`. The rules aim at
-//! common shapes, not at every possible secret:
+//! Piped output, recorded command lines and questions can hold API keys,
+//! tokens and passwords. Each match is replaced with `[REDACTED]`. The rules
+//! aim at common shapes, not at every possible secret:
 //!
 //! * tokens with a known prefix, such as `gsk_...`, `ghp_...`, `sk-...`,
-//!   `AKIA...`, `xoxb-...`, and JSON Web Tokens,
+//!   `sk_live_...`, `AKIA...`, `xoxb-...`, and JSON Web Tokens,
 //! * the value of a key whose name ends in `password`, `secret`, `token`,
 //!   `api_key` and the like, in `key=value`, `key: value` and JSON forms,
-//! * the token after `Bearer` or `Basic`,
+//! * the credentials in an `Authorization` header, whatever the scheme, and
+//!   the token after `Bearer` or `Basic`,
 //! * the password in a URL such as `https://user:pass@host`,
-//! * the body of a PEM private key block (see `Trimmer` in trim.zig).
+//! * passwords on command lines: `-u user:pass`, `mysql -ppass`,
+//!   `sshpass -p pass`,
+//! * PEM private keys: within one line here, and over several lines in
+//!   `Trimmer` in trim.zig.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -23,44 +27,88 @@ pub const Redacted = struct {
     count: usize,
 };
 
+const Rule = *const fn (Allocator, []const u8, *usize) Allocator.Error![]u8;
+
+/// The rules, in order. Later rules skip what earlier ones replaced.
+const rules = [_]Rule{
+    inlinePrivateKeys,
+    urlPasswords,
+    authHeaders,
+    prefixedTokens,
+    cliPasswords,
+    keyValues,
+};
+
 /// Redacts one line. The caller owns `text`.
 pub fn line(gpa: Allocator, input: []const u8) Allocator.Error!Redacted {
     var count: usize = 0;
-    const a = try urlPasswords(gpa, input, &count);
-    defer gpa.free(a);
-    const b = try authSchemes(gpa, a, &count);
-    defer gpa.free(b);
-    const c = try prefixedTokens(gpa, b, &count);
-    defer gpa.free(c);
-    const d = try keyValues(gpa, c, &count);
-    return .{ .text = d, .count = count };
+    var current = try gpa.dupe(u8, input);
+    for (rules) |rule| {
+        const next = rule(gpa, current, &count) catch |err| {
+            gpa.free(current);
+            return err;
+        };
+        gpa.free(current);
+        current = next;
+    }
+    return .{ .text = current, .count = count };
 }
 
 /// Redacts text of any number of lines, for short text such as a command
-/// line. The result is allocated in `arena`.
+/// line or a question. The result is allocated in `arena`.
 pub fn text(arena: Allocator, input: []const u8, count: *usize) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, input, '\n');
     var first = true;
+    var in_key = false;
     while (lines.next()) |l| {
         if (!first) try out.append(arena, '\n');
         first = false;
+        if (in_key) {
+            if (isPemEnd(l)) {
+                in_key = false;
+            } else if (isPemBodyLine(l)) {
+                try out.appendSlice(arena, marker);
+                continue;
+            } else in_key = false;
+        }
         const r = try line(arena, l);
         count.* += r.count;
         try out.appendSlice(arena, r.text);
+        if (startsPrivateKeyBlock(l)) {
+            in_key = true;
+            count.* += 1;
+        }
     }
     return out.items;
 }
 
-/// Whether `l` starts a PEM private key block.
-pub fn isPrivateKeyBegin(l: []const u8) bool {
-    return std.mem.indexOf(u8, l, "-----BEGIN") != null and
-        std.mem.indexOf(u8, l, "PRIVATE KEY") != null;
+const pem_begin = "-----BEGIN";
+const pem_end = "-----END";
+
+/// Whether `l` starts a PEM private key block whose body is on the lines
+/// that follow: it ends with the BEGIN marker, and has no END marker.
+pub fn startsPrivateKeyBlock(l: []const u8) bool {
+    const t = std.mem.trimEnd(u8, l, " \t\r");
+    const begin = std.mem.indexOf(u8, t, pem_begin) orelse return false;
+    return std.mem.endsWith(u8, t, "PRIVATE KEY-----") and
+        std.mem.indexOfPos(u8, t, begin, pem_end) == null;
 }
 
 /// Whether `l` ends a PEM block.
 pub fn isPemEnd(l: []const u8) bool {
-    return std.mem.indexOf(u8, l, "-----END") != null;
+    return std.mem.indexOf(u8, l, pem_end) != null;
+}
+
+/// Whether `l` can be inside the body of a PEM block: base64, or one of the
+/// headers of an encrypted key, or empty.
+pub fn isPemBodyLine(l: []const u8) bool {
+    const t = std.mem.trim(u8, l, " \t\r");
+    if (std.mem.startsWith(u8, t, "Proc-Type:") or std.mem.startsWith(u8, t, "DEK-Info:")) return true;
+    for (t) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=')) return false;
+    }
+    return true;
 }
 
 fn isTokenChar(c: u8) bool {
@@ -75,16 +123,62 @@ fn isBase64Char(c: u8) bool {
     };
 }
 
+fn isValueChar(c: u8) bool {
+    return !std.ascii.isWhitespace(c) and c != '"' and c != '\'';
+}
+
 fn runEnd(s: []const u8, start: usize, comptime pred: fn (u8) bool) usize {
     var i = start;
     while (i < s.len and pred(s[i])) i += 1;
     return i;
 }
 
+/// Copies `s` with `ranges` (sorted, not overlapping) replaced by the marker.
+const Replacer = struct {
+    gpa: Allocator,
+    s: []const u8,
+    out: std.ArrayList(u8) = .empty,
+    copied: usize = 0,
+    count: *usize,
+
+    fn replace(r: *Replacer, start: usize, end: usize) Allocator.Error!void {
+        try r.out.appendSlice(r.gpa, r.s[r.copied..start]);
+        try r.out.appendSlice(r.gpa, marker);
+        r.copied = end;
+        r.count.* += 1;
+    }
+
+    fn finish(r: *Replacer) Allocator.Error![]u8 {
+        try r.out.appendSlice(r.gpa, r.s[r.copied..]);
+        return r.out.toOwnedSlice(r.gpa);
+    }
+};
+
+/// `-----BEGIN ... PRIVATE KEY-----<body>-----END`, all on one line, as in
+/// a JSON file that stores a key with `\n` escapes.
+fn inlinePrivateKeys(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
+    var r: Replacer = .{ .gpa = gpa, .s = s, .count = count };
+    errdefer r.out.deinit(gpa);
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, s, i, pem_begin)) |begin| {
+        // The BEGIN marker ends at the next `-----`.
+        const label_end = std.mem.indexOfPos(u8, s, begin + pem_begin.len, "-----") orelse break;
+        const body_start = label_end + 5;
+        if (std.mem.indexOf(u8, s[begin..label_end], "PRIVATE KEY") == null) {
+            i = body_start;
+            continue;
+        }
+        const end = std.mem.indexOfPos(u8, s, body_start, pem_end) orelse break;
+        if (end > body_start) try r.replace(body_start, end);
+        i = end + pem_end.len;
+    }
+    return r.finish();
+}
+
 /// `scheme://user:password@host`: the password goes.
 fn urlPasswords(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
+    var r: Replacer = .{ .gpa = gpa, .s = s, .count = count };
+    errdefer r.out.deinit(gpa);
     var i: usize = 0;
     while (std.mem.indexOfPos(u8, s, i, "://")) |sep| {
         const auth_start = sep + 3;
@@ -92,45 +186,79 @@ fn urlPasswords(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]
         var end = auth_start;
         while (end < s.len and !std.ascii.isWhitespace(s[end]) and std.mem.indexOfScalar(u8, "/\"'<>", s[end]) == null) end += 1;
         const authority = s[auth_start..end];
-        if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
-            if (std.mem.indexOfScalar(u8, authority[0..at], ':')) |colon| {
-                if (colon + 1 < at) {
-                    try out.appendSlice(gpa, s[i .. auth_start + colon + 1]);
-                    try out.appendSlice(gpa, marker);
-                    count.* += 1;
-                    i = auth_start + at;
+        i = auth_start;
+        const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse continue;
+        const colon = std.mem.indexOfScalar(u8, authority[0..at], ':') orelse continue;
+        if (colon + 1 >= at or std.mem.startsWith(u8, authority[colon + 1 ..], marker)) continue;
+        try r.replace(auth_start + colon + 1, auth_start + at);
+        i = auth_start + at;
+    }
+    return r.finish();
+}
+
+/// Whether a word after `Bearer` or `Basic` in running text looks like a
+/// credential rather than an English word, as in "Basic authentication".
+fn looksLikeCredential(t: []const u8) bool {
+    if (t.len < 8) return false;
+    var digit = false;
+    var upper = false;
+    var lower = false;
+    for (t) |c| {
+        if (std.ascii.isDigit(c)) digit = true;
+        if (std.ascii.isUpper(c)) upper = true;
+        if (std.ascii.isLower(c)) lower = true;
+        if (c == '+' or c == '/' or c == '=') return true;
+    }
+    return digit or (upper and lower);
+}
+
+/// `Authorization: <scheme> <credentials>` with any scheme, and `Bearer` or
+/// `Basic` followed by a credential anywhere else.
+fn authHeaders(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
+    var r: Replacer = .{ .gpa = gpa, .s = s, .count = count };
+    errdefer r.out.deinit(gpa);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i > 0 and isKeyChar(s[i - 1])) {
+            i += 1;
+            continue;
+        }
+        if (startsWithIgnoreCase(s[i..], "authorization")) {
+            var j = i + "authorization".len;
+            if (j < s.len and (s[j] == '"' or s[j] == '\'')) j += 1;
+            while (j < s.len and s[j] == ' ') j += 1;
+            if (j < s.len and (s[j] == ':' or s[j] == '=')) {
+                j += 1;
+                while (j < s.len and s[j] == ' ') j += 1;
+                if (j < s.len and (s[j] == '"' or s[j] == '\'')) j += 1;
+                const scheme_end = runEnd(s, j, std.ascii.isAlphabetic);
+                var start = scheme_end;
+                while (start < s.len and s[start] == ' ') start += 1;
+                const end = runEnd(s, start, isValueChar);
+                if (scheme_end > j and start > scheme_end and end > start and
+                    !std.mem.startsWith(u8, s[start..], marker))
+                {
+                    try r.replace(start, end);
+                    i = end;
                     continue;
                 }
             }
         }
-        try out.appendSlice(gpa, s[i..auth_start]);
-        i = auth_start;
-    }
-    try out.appendSlice(gpa, s[i..]);
-    return out.toOwnedSlice(gpa);
-}
-
-/// `Bearer <token>` and `Basic <token>`.
-fn authSchemes(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var i: usize = 0;
-    var copied: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (i > 0 and isTokenChar(s[i - 1])) continue;
-        const scheme_len: usize = if (startsWithIgnoreCase(s[i..], "bearer ")) 6 else if (startsWithIgnoreCase(s[i..], "basic ")) 5 else continue;
+        const scheme_len: usize = if (startsWithIgnoreCase(s[i..], "bearer ")) 6 else if (startsWithIgnoreCase(s[i..], "basic ")) 5 else {
+            i += 1;
+            continue;
+        };
         var start = i + scheme_len;
         while (start < s.len and s[start] == ' ') start += 1;
         const end = runEnd(s, start, isBase64Char);
-        if (end - start < 8 or std.mem.startsWith(u8, s[start..], marker)) continue;
-        try out.appendSlice(gpa, s[copied..start]);
-        try out.appendSlice(gpa, marker);
-        count.* += 1;
-        copied = end;
+        if (!looksLikeCredential(s[start..end])) {
+            i += 1;
+            continue;
+        }
+        try r.replace(start, end);
         i = end;
     }
-    try out.appendSlice(gpa, s[copied..]);
-    return out.toOwnedSlice(gpa);
+    return r.finish();
 }
 
 const Prefix = struct {
@@ -144,6 +272,11 @@ const Prefix = struct {
 const prefixes = [_]Prefix{
     .{ .text = "gsk_", .min_body = 20 }, // Groq
     .{ .text = "sk-", .min_body = 20 }, // OpenAI, Anthropic (sk-ant-...)
+    .{ .text = "sk_live_", .min_body = 16 }, // Stripe
+    .{ .text = "sk_test_", .min_body = 16 },
+    .{ .text = "rk_live_", .min_body = 16 },
+    .{ .text = "rk_test_", .min_body = 16 },
+    .{ .text = "whsec_", .min_body = 20 },
     .{ .text = "ghp_", .min_body = 20 }, // GitHub
     .{ .text = "gho_", .min_body = 20 },
     .{ .text = "ghu_", .min_body = 20 },
@@ -169,10 +302,9 @@ fn isTokenOrDot(c: u8) bool {
 }
 
 fn prefixedTokens(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
+    var r: Replacer = .{ .gpa = gpa, .s = s, .count = count };
+    errdefer r.out.deinit(gpa);
     var i: usize = 0;
-    var copied: usize = 0;
     outer: while (i < s.len) {
         if (i == 0 or !isTokenChar(s[i - 1])) {
             for (prefixes) |p| {
@@ -181,18 +313,102 @@ fn prefixedTokens(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error!
                 const end = if (p.dots) runEnd(s, body_start, isTokenOrDot) else runEnd(s, body_start, isTokenChar);
                 if (end - body_start < p.min_body) continue;
                 if (p.dots and std.mem.count(u8, s[body_start..end], ".") < 2) continue;
-                try out.appendSlice(gpa, s[copied..i]);
-                try out.appendSlice(gpa, marker);
-                count.* += 1;
-                copied = end;
+                try r.replace(i, end);
                 i = end;
                 continue :outer;
             }
         }
         i += 1;
     }
-    try out.appendSlice(gpa, s[copied..]);
-    return out.toOwnedSlice(gpa);
+    return r.finish();
+}
+
+/// Where the word at `i` starts a command-line word: at the start, or after
+/// a space or a quote.
+fn atWordStart(s: []const u8, i: usize) bool {
+    return i == 0 or s[i - 1] == ' ' or s[i - 1] == '\t' or s[i - 1] == '"' or s[i - 1] == '\'';
+}
+
+/// The value at `start`: up to the matching quote, or to whitespace.
+fn valueRange(s: []const u8, start: usize) struct { start: usize, end: usize } {
+    if (start < s.len and (s[start] == '"' or s[start] == '\'')) {
+        const end = std.mem.indexOfScalarPos(u8, s, start + 1, s[start]) orelse s.len;
+        return .{ .start = start + 1, .end = end };
+    }
+    return .{ .start = start, .end = runEnd(s, start, isValueChar) };
+}
+
+/// Whether `s` names one of `commands` as a word before `before`.
+fn mentionsCommand(s: []const u8, before: usize, commands: []const []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, s[0..before], " \t;|&()'\"/");
+    while (words.next()) |w| {
+        for (commands) |c| {
+            if (std.mem.eql(u8, w, c)) return true;
+        }
+    }
+    return false;
+}
+
+const mysql_commands = [_][]const u8{ "mysql", "mariadb", "mysqldump", "mysqladmin", "mysqlsh", "mariadb-dump" };
+
+/// Passwords in command-line options: `-u user:pass` and `--user user:pass`
+/// (curl and others), `-ppass` after mysql and its relatives, and
+/// `-p pass` after sshpass.
+fn cliPasswords(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
+    var r: Replacer = .{ .gpa = gpa, .s = s, .count = count };
+    errdefer r.out.deinit(gpa);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] != '-' or !atWordStart(s, i)) {
+            i += 1;
+            continue;
+        }
+        // `-u user:pass`, `-uuser:pass`, `--user user:pass`, `--user=user:pass`.
+        const user_len: usize = if (std.mem.startsWith(u8, s[i..], "--user") and (i + 6 == s.len or s[i + 6] == ' ' or s[i + 6] == '='))
+            6
+        else if (std.mem.startsWith(u8, s[i..], "-u"))
+            2
+        else
+            0;
+        if (user_len > 0) {
+            var j = i + user_len;
+            if (j < s.len and s[j] == '=') j += 1;
+            while (j < s.len and s[j] == ' ') j += 1;
+            const v = valueRange(s, j);
+            if (std.mem.indexOfScalar(u8, s[v.start..v.end], ':')) |colon| {
+                const pass_start = v.start + colon + 1;
+                if (pass_start < v.end and !std.mem.startsWith(u8, s[pass_start..], marker)) {
+                    try r.replace(pass_start, v.end);
+                    i = v.end;
+                    continue;
+                }
+            }
+        }
+        // `-ppass` for mysql, `-p pass` or `-ppass` for sshpass.
+        if (std.mem.startsWith(u8, s[i..], "-p") and i + 2 < s.len) {
+            const attached = s[i + 2] != ' ';
+            if (attached and s[i + 2] != '-' and mentionsCommand(s, i, &mysql_commands)) {
+                const v = valueRange(s, i + 2);
+                if (v.end > v.start and !std.mem.startsWith(u8, s[v.start..], marker)) {
+                    try r.replace(v.start, v.end);
+                    i = v.end;
+                    continue;
+                }
+            }
+            if (mentionsCommand(s, i, &.{"sshpass"})) {
+                var j = i + 2;
+                while (j < s.len and s[j] == ' ') j += 1;
+                const v = valueRange(s, j);
+                if (v.end > v.start and !std.mem.startsWith(u8, s[v.start..], marker)) {
+                    try r.replace(v.start, v.end);
+                    i = v.end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    return r.finish();
 }
 
 /// A key whose name ends in one of these holds a secret.
@@ -216,20 +432,27 @@ fn isKeyChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
 }
 
+fn endsWithIgnoreCase(s: []const u8, suffix: []const u8) bool {
+    return s.len >= suffix.len and std.ascii.eqlIgnoreCase(s[s.len - suffix.len ..], suffix);
+}
+
 fn isSecretKey(key: []const u8) bool {
     for (secret_key_endings) |ending| {
-        if (key.len >= ending.len and std.ascii.eqlIgnoreCase(key[key.len - ending.len ..], ending)) return true;
+        if (endsWithIgnoreCase(key, ending)) return true;
     }
     return false;
 }
 
 /// Values that are not secrets even after a secret-sounding key.
-fn isHarmlessValue(v: []const u8) bool {
-    for ([_][]const u8{ "true", "false", "null", "none", "bearer", "basic", "yes", "no" }) |word| {
+fn isHarmlessValue(key: []const u8, v: []const u8) bool {
+    for ([_][]const u8{ "true", "false", "null", "none", "yes", "no" }) |word| {
         if (std.ascii.eqlIgnoreCase(v, word)) return true;
     }
-    // Small numbers, such as `max_token: 100`.
-    if (v.len < 8) {
+    // A shell variable or command substitution, not the secret itself.
+    if (v[0] == '$') return true;
+    // Small numbers after a `...token` key, such as `max_token: 100`. A
+    // number after `password` is a password.
+    if (endsWithIgnoreCase(key, "token") and v.len < 8) {
         for (v) |c| {
             if (!std.ascii.isDigit(c)) return false;
         }
@@ -240,10 +463,9 @@ fn isHarmlessValue(v: []const u8) bool {
 
 /// `KEY=value`, `key: value`, `"key": "value"`, `--password=value`.
 fn keyValues(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
+    var r: Replacer = .{ .gpa = gpa, .s = s, .count = count };
+    errdefer r.out.deinit(gpa);
     var i: usize = 0;
-    var copied: usize = 0;
     while (i < s.len) {
         if (!isKeyChar(s[i]) or (i > 0 and isKeyChar(s[i - 1]))) {
             i += 1;
@@ -258,6 +480,7 @@ fn keyValues(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 
         if (j < s.len and (s[j] == '"' or s[j] == '\'')) j += 1;
         while (j < s.len and s[j] == ' ') j += 1;
         if (j >= s.len or (s[j] != '=' and s[j] != ':')) continue;
+        const colon = s[j] == ':';
         j += 1;
         if (j < s.len and s[j] == '=') continue; // `==` is a comparison.
         while (j < s.len and s[j] == ' ') j += 1;
@@ -265,26 +488,33 @@ fn keyValues(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error![]u8 
         var value_start = j;
         var value_end = j;
         if (j < s.len and (s[j] == '"' or s[j] == '\'')) {
+            // A quoted value. Backslash escapes, as in JSON, do not end it.
             const quote = s[j];
             value_start = j + 1;
-            value_end = std.mem.indexOfScalarPos(u8, s, value_start, quote) orelse s.len;
+            value_end = value_start;
+            while (value_end < s.len and s[value_end] != quote) {
+                value_end += if (s[value_end] == '\\' and value_end + 1 < s.len) 2 else 1;
+            }
+            value_end = @min(value_end, s.len);
+        } else if (colon) {
+            // `key: value` runs to the end of the line, as in YAML and in
+            // headers, or to a separator.
+            while (value_end < s.len and std.mem.indexOfScalar(u8, ",;\"'})]", s[value_end]) == null) value_end += 1;
+            value_end = value_start + std.mem.trimEnd(u8, s[value_start..value_end], " \t").len;
         } else {
             while (value_end < s.len and !std.ascii.isWhitespace(s[value_end]) and
                 std.mem.indexOfScalar(u8, ",;&\"'})]", s[value_end]) == null) value_end += 1;
         }
-        // An earlier rule already replaced it.
-        if (std.mem.startsWith(u8, s[value_start..], marker)) continue;
         const value = s[value_start..value_end];
-        if (value.len == 0 or isHarmlessValue(value)) continue;
+        // Already replaced by an earlier rule. An unquoted value stops at
+        // the `]` of the marker, so look one byte further.
+        if (std.mem.indexOf(u8, s[value_start..@min(s.len, value_end + 1)], marker) != null) continue;
+        if (value.len == 0 or isHarmlessValue(key, value)) continue;
 
-        try out.appendSlice(gpa, s[copied..value_start]);
-        try out.appendSlice(gpa, marker);
-        count.* += 1;
-        copied = value_end;
+        try r.replace(value_start, value_end);
         i = value_end;
     }
-    try out.appendSlice(gpa, s[copied..]);
-    return out.toOwnedSlice(gpa);
+    return r.finish();
 }
 
 fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
@@ -348,8 +578,65 @@ test "multi-line text" {
 }
 
 test "PEM markers" {
-    try testing.expect(isPrivateKeyBegin("-----BEGIN OPENSSH PRIVATE KEY-----"));
-    try testing.expect(isPrivateKeyBegin("-----BEGIN RSA PRIVATE KEY-----"));
-    try testing.expect(!isPrivateKeyBegin("-----BEGIN CERTIFICATE-----"));
+    try testing.expect(startsPrivateKeyBlock("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    try testing.expect(startsPrivateKeyBlock("key.pem:-----BEGIN RSA PRIVATE KEY-----  "));
+    try testing.expect(!startsPrivateKeyBlock("-----BEGIN CERTIFICATE-----"));
+    try testing.expect(!startsPrivateKeyBlock("x = \"-----BEGIN PRIVATE KEY-----\""));
+    try testing.expect(!startsPrivateKeyBlock("-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----"));
     try testing.expect(isPemEnd("-----END RSA PRIVATE KEY-----"));
+    try testing.expect(isPemBodyLine("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC+/=="));
+    try testing.expect(isPemBodyLine("Proc-Type: 4,ENCRYPTED"));
+    try testing.expect(!isPemBodyLine("src/main.go:12: something else"));
+}
+
+test "a private key on one line" {
+    try expectRedacted(
+        "{\"private_key\": \"-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----\\n\", \"client_email\": \"a@b.com\"}",
+        1,
+        "{\"private_key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADAN\\nBgkqhkiG\\n-----END PRIVATE KEY-----\\n\", \"client_email\": \"a@b.com\"}",
+    );
+    try expectRedacted("-----BEGIN CERTIFICATE-----abc-----END CERTIFICATE-----", 0, "-----BEGIN CERTIFICATE-----abc-----END CERTIFICATE-----");
+    // Another secret on the same line still goes.
+    try expectRedacted("GROQ_API_KEY=[REDACTED] # -----BEGIN RSA PRIVATE KEY-----", 1, "GROQ_API_KEY=gsk_abcdefghijklmnopqrstuvwxyz0123 # -----BEGIN RSA PRIVATE KEY-----");
+}
+
+test "authorization headers with any scheme" {
+    try expectRedacted("Authorization: Token [REDACTED]", 1, "Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b");
+    try expectRedacted("-H 'authorization: token [REDACTED]'", 1, "-H 'authorization: token abc'");
+    try expectRedacted("Authorization: Bot [REDACTED]", 1, "Authorization: Bot MTk4NjIyNDgzNDcxOTI1MjQ4");
+    try expectRedacted("\"Authorization\": \"Digest [REDACTED]\"", 1, "\"Authorization\": \"Digest username=x\"");
+    try expectRedacted("Authorization: [REDACTED]", 1, "Authorization: s3cr3t-value");
+    // Words in running text are not credentials.
+    try expectRedacted("Basic authentication failed", 0, "Basic authentication failed");
+    try expectRedacted("a bearer instrument", 0, "a bearer instrument");
+}
+
+test "passwords on command lines" {
+    try expectRedacted("mysql --password=[REDACTED] -u root", 1, "mysql --password=123456 -u root");
+    try expectRedacted("mysql -u root -p[REDACTED] db", 1, "mysql -u root -phunter2 db");
+    try expectRedacted("mysql -u root -p db", 0, "mysql -u root -p db");
+    try expectRedacted("sshpass -p '[REDACTED]' ssh host", 1, "sshpass -p 'pw word' ssh host");
+    try expectRedacted("sshpass -p[REDACTED] ssh host", 1, "sshpass -ppw ssh host");
+    try expectRedacted("curl -u admin:[REDACTED] https://x", 1, "curl -u admin:pass https://x");
+    try expectRedacted("curl --user=admin:[REDACTED] x", 1, "curl --user=admin:p4ss x");
+    try expectRedacted("curl -u \"me:[REDACTED]\" x", 1, "curl -u \"me:a b\" x");
+    // `-p` means something else for other commands, and `-u user` has no
+    // password.
+    try expectRedacted("ssh -p2222 host", 0, "ssh -p2222 host");
+    try expectRedacted("tar -u -f x.tar", 0, "tar -u -f x.tar");
+    try expectRedacted("sudo -u postgres psql", 0, "sudo -u postgres psql");
+}
+
+test "Stripe keys" {
+    try expectRedacted("[REDACTED]", 1, "sk_live_4eC39HqLyjWDarjtT1zdp7dc");
+    try expectRedacted("key=[REDACTED]", 1, "key=rk_test_4eC39HqLyjWDarjtT1zdp7dc");
+}
+
+test "values that are not secrets, and values with spaces" {
+    try expectRedacted("PASSWORD=$(cat /run/secret)", 0, "PASSWORD=$(cat /run/secret)");
+    try expectRedacted("DB_PASSWORD=$DB_PASS", 0, "DB_PASSWORD=$DB_PASS");
+    try expectRedacted("password: [REDACTED]", 1, "password: correct horse battery staple");
+    try expectRedacted("token: [REDACTED], expires: 5", 1, "token: abc123, expires: 5");
+    try expectRedacted("{\"password\":\"[REDACTED]\"}", 1, "{\"password\":\"a\\\"b secret\"}");
+    try expectRedacted("max_token: 100", 0, "max_token: 100");
 }

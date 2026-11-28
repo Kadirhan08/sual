@@ -24,7 +24,7 @@ pub const Options = struct {
     /// How many lines of the answer are shown.
     answer_lines: usize,
     look: Look = .{},
-    /// Short notes shown at the top of the box.
+    /// Short notes shown at the top of the box. Plain text.
     notices: []const []const u8 = &.{},
 };
 
@@ -229,6 +229,22 @@ pub const Frame = struct {
         return f.widths.items.len;
     }
 };
+
+/// The notices to show: `fixed`, then how many secrets were redacted.
+pub fn noticeList(gpa: Allocator, fixed: []const []const u8, redacted: usize) Allocator.Error![]const []const u8 {
+    if (redacted == 0) return fixed;
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(gpa, fixed);
+    try list.append(gpa, try redactedNotice(gpa, redacted));
+    return list.items;
+}
+
+pub fn redactedNotice(gpa: Allocator, redacted: usize) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(gpa, "{d} secret{s} replaced with [REDACTED] before sending", .{
+        redacted,
+        if (redacted == 1) " was" else "s were",
+    });
+}
 
 /// `glyph`, `n` times.
 fn repeat(gpa: Allocator, glyph: []const u8, n: usize) Allocator.Error![]const u8 {
@@ -470,7 +486,8 @@ pub const View = struct {
                 if (n > 1) try hint_list.append(gpa, "up/down: select");
                 if (can_expand) try hint_list.append(gpa, expand_hint);
                 try hint_list.append(gpa, "type: follow up");
-                if (n > 0 or body.len > 0) try hint_list.append(gpa, "ctrl+y: copy");
+                const has_answer = std.mem.trim(u8, v.answer.items, " \t\r\n").len > 0;
+                if (n > 0 or has_answer) try hint_list.append(gpa, "ctrl+y: copy");
                 try hint_list.append(gpa, "esc: quit");
             },
         }
@@ -528,6 +545,9 @@ pub const Ui = struct {
     needs_draw: bool = true,
     /// How many answer lines the last frame showed. A page is one less.
     shown_body_rows: usize = 0,
+    /// The notices from the caller. The redaction notice is added to them
+    /// on every frame, because a follow-up question can raise the count.
+    notices: []const []const u8 = &.{},
 
     pub fn init(arena: Allocator, gpa: Allocator, tty: *Tty, session: *Session, options: Options) Ui {
         return .{
@@ -535,7 +555,8 @@ pub const Ui = struct {
             .frame_arena = .init(gpa),
             .tty = tty,
             .session = session,
-            .view = .{ .answer_lines = options.answer_lines, .look = options.look, .notices = options.notices },
+            .view = .{ .answer_lines = options.answer_lines, .look = options.look },
+            .notices = options.notices,
         };
     }
 
@@ -719,6 +740,7 @@ pub const Ui = struct {
     fn draw(ui: *Ui, size: tty_mod.Size) Allocator.Error!void {
         _ = ui.frame_arena.reset(.retain_capacity);
         const gpa = ui.frame_arena.allocator();
+        ui.view.notices = try noticeList(gpa, ui.notices, ui.session.redacted);
         const f = try ui.view.frame(gpa, size.cols, size.rows);
 
         var out: std.ArrayList(u8) = .empty;
@@ -1013,4 +1035,30 @@ test "a long notice wraps, and notices give way to the answer" {
     rows = try plainRows(gpa, &f);
     try testing.expect(f.rows() <= 4);
     try testing.expectEqualStrings("│ an answer                            │", rows[1]);
+}
+
+test "the copy hint needs something to copy" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    var v: View = .{ .state = .answered, .question = "q" };
+    var f = try v.frame(gpa, 81, 24);
+    var rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.indexOf(u8, rows[1], "(no answer)") != null);
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+y") == null);
+    try v.answer.appendSlice(gpa, "an answer");
+    f = try v.frame(gpa, 81, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+y: copy") != null);
+}
+
+test "the redaction notice" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const fixed = [_][]const u8{"config warning"};
+    try testing.expectEqual(@as(usize, 1), (try noticeList(gpa, &fixed, 0)).len);
+    const two = try noticeList(gpa, &fixed, 1);
+    try testing.expectEqualStrings("1 secret was replaced with [REDACTED] before sending", two[1]);
+    try testing.expectEqualStrings("3 secrets were replaced with [REDACTED] before sending", try redactedNotice(gpa, 3));
 }

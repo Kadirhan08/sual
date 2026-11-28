@@ -8,14 +8,17 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The tests and the build do not need the token afterwards.
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -37,6 +40,7 @@ jobs:
 
       - name: Test
         run: |
+          python -m ziglang fmt --check build.zig build.zig.zon src
           python -m ziglang build test
           python -m ziglang build
           python test/e2e.py
@@ -55,7 +59,27 @@ jobs:
           done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Only this job can write to the repository. It runs no code from it.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "sual $GITHUB_REF_NAME" --generate-notes
