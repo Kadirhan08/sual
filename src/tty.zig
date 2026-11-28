@@ -28,6 +28,12 @@ pub const Key = union(enum) {
     ctrl_k,
     ctrl_u,
     ctrl_w,
+    /// Shows more or less of the answer.
+    ctrl_o,
+    /// Copies to the clipboard.
+    ctrl_y,
+    page_up,
+    page_down,
     /// A key or sequence sual has no use for.
     unknown,
 };
@@ -207,9 +213,11 @@ pub fn parseKey(buf: []const u8) Parsed {
         0x06 => return one(.right, 1),
         0x0b => return one(.ctrl_k, 1),
         0x0e => return one(.down, 1),
+        0x0f => return one(.ctrl_o, 1),
         0x10 => return one(.up, 1),
         0x15 => return one(.ctrl_u, 1),
         0x17 => return one(.ctrl_w, 1),
+        0x19 => return one(.ctrl_y, 1),
         else => {},
     }
     if (c < 0x20) return one(.unknown, 1);
@@ -247,6 +255,10 @@ fn parseEscape(buf: []const u8) Parsed {
                     .home
                 else if (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8"))
                     .end
+                else if (std.mem.eql(u8, params, "5"))
+                    .page_up
+                else if (std.mem.eql(u8, params, "6"))
+                    .page_down
                 else if (std.mem.startsWith(u8, params, "27;"))
                     // xterm modifyOtherKeys: `27;modifiers;code~`.
                     extendedKey(params[3..], true)
@@ -309,9 +321,11 @@ fn extendedKey(params: []const u8, modifiers_first: bool) Key {
             'j', 'm' => .enter,
             'k' => .ctrl_k,
             'n' => .down,
+            'o' => .ctrl_o,
             'p' => .up,
             'u' => .ctrl_u,
             'w' => .ctrl_w,
+            'y' => .ctrl_y,
             else => .unknown,
         };
     }
@@ -351,6 +365,8 @@ test "plain keys" {
     try expectKey(.enter, 1, "\r");
     try expectKey(.backspace, 1, "\x7f");
     try expectKey(.ctrl_c, 1, "\x03");
+    try expectKey(.ctrl_o, 1, "\x0f");
+    try expectKey(.ctrl_y, 1, "\x19");
     try expectKey(.{ .char = 0xe9 }, 2, "\xc3\xa9x");
     try expectKey(.unknown, 1, "\xff");
 }
@@ -364,11 +380,15 @@ test "escape sequences" {
     try expectKey(.unknown, 6, "\x1b[200~");
     try expectKey(.escape, 1, "\x1b\x1b");
     try expectKey(.word_left, 2, "\x1bb");
+    try expectKey(.page_up, 4, "\x1b[5~");
+    try expectKey(.page_down, 4, "\x1b[6~");
 }
 
 test "extended keys" {
     try expectKey(.ctrl_c, 7, "\x1b[99;5u");
     try expectKey(.ctrl_d, 8, "\x1b[100;5u");
+    try expectKey(.ctrl_o, 8, "\x1b[111;5u");
+    try expectKey(.ctrl_y, 8, "\x1b[121;5u");
     try expectKey(.ctrl_c, 10, "\x1b[27;5;99~");
     try expectKey(.escape, 5, "\x1b[27u");
     try expectKey(.enter, 5, "\x1b[13u");

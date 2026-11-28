@@ -1,11 +1,15 @@
-//! Piped input: cleaned line by line, and cut in the middle when it is long.
+//! Piped input: cleaned line by line, secrets removed, and cut in the
+//! middle when it is long.
 //!
 //! `Trimmer` takes the input in chunks, so a very large input never has to
 //! be held in memory. It keeps the first `keep` lines and the last `keep`
 //! lines. The lines between them are dropped and replaced with a marker.
+//! If the kept lines are still more than `max_bytes`, more lines go from
+//! the middle, so that a few very long lines cannot fill the request.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const redact = @import("redact.zig");
 
 /// A longer line is cut. This guards against inputs such as minified files.
 pub const max_line_bytes = 4096;
@@ -14,11 +18,14 @@ pub const Result = struct {
     text: []u8,
     total_lines: usize,
     removed_lines: usize,
+    /// How many secrets were replaced with `[REDACTED]`.
+    redacted: usize,
 };
 
 pub const Trimmer = struct {
     gpa: Allocator,
     keep: usize,
+    max_bytes: usize,
     head: std.ArrayList([]u8) = .empty,
     /// Ring buffer of the last `keep` lines seen after the head filled up.
     tail: [][]u8 = &.{},
@@ -29,10 +36,13 @@ pub const Trimmer = struct {
     current: std.ArrayList(u8) = .empty,
     current_cut: usize = 0,
     current_started: bool = false,
+    redacted: usize = 0,
+    /// Inside a PEM private key block. Its lines are replaced.
+    in_private_key: bool = false,
 
-    pub fn init(gpa: Allocator, keep: usize) Allocator.Error!Trimmer {
+    pub fn init(gpa: Allocator, keep: usize, max_bytes: usize) Allocator.Error!Trimmer {
         std.debug.assert(keep > 0);
-        return .{ .gpa = gpa, .keep = keep, .tail = try gpa.alloc([]u8, keep) };
+        return .{ .gpa = gpa, .keep = keep, .max_bytes = max_bytes, .tail = try gpa.alloc([]u8, keep) };
     }
 
     pub fn deinit(t: *Trimmer) void {
@@ -62,7 +72,8 @@ pub const Trimmer = struct {
     }
 
     fn endLine(t: *Trimmer) Allocator.Error!void {
-        const line = try cleanLine(t.gpa, t.current.items, t.current_cut);
+        const clean = try cleanLine(t.gpa, t.current.items, t.current_cut);
+        const line = try t.redactLine(clean);
         t.current.clearRetainingCapacity();
         t.current_cut = 0;
         t.current_started = false;
@@ -82,16 +93,70 @@ pub const Trimmer = struct {
         t.tail_next = (t.tail_next + 1) % t.keep;
     }
 
+    /// Takes ownership of `clean` and returns the line to keep.
+    fn redactLine(t: *Trimmer, clean: []u8) Allocator.Error![]u8 {
+        if (t.in_private_key) {
+            if (redact.isPemEnd(clean)) {
+                t.in_private_key = false;
+                return clean;
+            }
+            t.gpa.free(clean);
+            return t.gpa.dupe(u8, redact.marker);
+        }
+        if (redact.isPrivateKeyBegin(clean)) {
+            t.in_private_key = true;
+            t.redacted += 1;
+            return clean;
+        }
+        defer t.gpa.free(clean);
+        const r = try redact.line(t.gpa, clean);
+        t.redacted += r.count;
+        return r.text;
+    }
+
     /// Returns the trimmed text. The caller owns `text`.
     pub fn finish(t: *Trimmer) Allocator.Error!Result {
         // A last line without a newline still counts.
         if (t.current_started) try t.endLine();
 
-        const removed = t.total_lines - t.head.items.len - t.tail_len;
+        // The kept lines in order: the head, then the tail.
+        var kept: std.ArrayList([]const u8) = .empty;
+        defer kept.deinit(t.gpa);
+        try kept.appendSlice(t.gpa, t.head.items);
+        const start = if (t.tail_len == t.keep) t.tail_next else 0;
+        for (0..t.tail_len) |i| try kept.append(t.gpa, t.tail[(start + i) % t.keep]);
+        // When `keep` already dropped lines, the lines cut here must touch
+        // that gap, so that one marker covers everything that is missing.
+        const has_gap = t.total_lines > kept.items.len;
+        const max_first = if (has_gap) t.head.items.len else kept.items.len;
+        const max_last = if (has_gap) t.tail_len else kept.items.len;
+
+        // Within `max_bytes`: lines from the start fill up to half of it,
+        // and lines from the end take what is left.
+        var total: usize = 0;
+        for (kept.items) |line| total += line.len + 1;
+        var first_n = max_first;
+        var last_n = kept.items.len - max_first;
+        if (total > t.max_bytes) {
+            var used: usize = 0;
+            first_n = 0;
+            last_n = 0;
+            while (first_n < max_first and used + kept.items[first_n].len + 1 <= t.max_bytes / 2) {
+                used += kept.items[first_n].len + 1;
+                first_n += 1;
+            }
+            while (last_n < @min(max_last, kept.items.len - first_n)) {
+                const line = kept.items[kept.items.len - 1 - last_n];
+                if (used + line.len + 1 > t.max_bytes) break;
+                used += line.len + 1;
+                last_n += 1;
+            }
+        }
+        const removed = t.total_lines - first_n - last_n;
+
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(t.gpa);
-
-        for (t.head.items) |line| {
+        for (kept.items[0..first_n]) |line| {
             try out.appendSlice(t.gpa, line);
             try out.append(t.gpa, '\n');
         }
@@ -100,15 +165,15 @@ pub const Trimmer = struct {
             const marker = std.fmt.bufPrint(&buf, "[... {d} lines removed here by sual ...]\n", .{removed}) catch unreachable;
             try out.appendSlice(t.gpa, marker);
         }
-        const start = if (t.tail_len == t.keep) t.tail_next else 0;
-        for (0..t.tail_len) |i| {
-            try out.appendSlice(t.gpa, t.tail[(start + i) % t.keep]);
+        for (kept.items[kept.items.len - last_n ..]) |line| {
+            try out.appendSlice(t.gpa, line);
             try out.append(t.gpa, '\n');
         }
         return .{
             .text = try out.toOwnedSlice(t.gpa),
             .total_lines = t.total_lines,
             .removed_lines = removed,
+            .redacted = t.redacted,
         };
     }
 };
@@ -192,7 +257,11 @@ fn skipEscape(line: []const u8, start: usize) usize {
 const testing = std.testing;
 
 fn trimAll(keep: usize, input: []const u8, chunk: usize) !Result {
-    var t: Trimmer = try .init(testing.allocator, keep);
+    return trimAllBytes(keep, 1 << 30, input, chunk);
+}
+
+fn trimAllBytes(keep: usize, max_bytes: usize, input: []const u8, chunk: usize) !Result {
+    var t: Trimmer = try .init(testing.allocator, keep, max_bytes);
     defer t.deinit();
     var i: usize = 0;
     while (i < input.len) : (i += chunk) {
@@ -282,4 +351,56 @@ test "a very long line is cut" {
     defer testing.allocator.free(r.text);
     try testing.expect(std.mem.endsWith(u8, r.text, "x [... 500 bytes cut]\n"));
     try testing.expectEqual(@as(usize, 1), r.total_lines);
+}
+
+test "the byte limit cuts more lines from the middle" {
+    // Ten lines of 9 bytes each (with the newline): 90 bytes.
+    const input = "line0001\nline0002\nline0003\nline0004\nline0005\nline0006\nline0007\nline0008\nline0009\nline0010\n";
+    const r = try trimAllBytes(200, 40, input, 7);
+    defer testing.allocator.free(r.text);
+    try testing.expectEqualStrings("line0001\nline0002\n[... 6 lines removed here by sual ...]\nline0009\nline0010\n", r.text);
+    try testing.expectEqual(@as(usize, 6), r.removed_lines);
+
+    // The line limit and the byte limit together: one marker, one count.
+    const both = try trimAllBytes(3, 40, input, 7);
+    defer testing.allocator.free(both.text);
+    try testing.expectEqualStrings("line0001\nline0002\n[... 6 lines removed here by sual ...]\nline0009\nline0010\n", both.text);
+
+    // A short head never borrows lines from after the gap.
+    const gap = try trimAllBytes(1, 30, input, 7);
+    defer testing.allocator.free(gap.text);
+    try testing.expectEqualStrings("line0001\n[... 8 lines removed here by sual ...]\nline0010\n", gap.text);
+}
+
+test "a short input is not cut by the byte limit" {
+    const r = try trimAllBytes(200, 1000, "a\nb\n", 1);
+    defer testing.allocator.free(r.text);
+    try testing.expectEqualStrings("a\nb\n", r.text);
+    try testing.expectEqual(@as(usize, 0), r.removed_lines);
+}
+
+test "secrets are redacted and counted" {
+    const input =
+        \\export GROQ_API_KEY=gsk_abcdefghijklmnopqrstuvwxyz0123
+        \\ok
+        \\-----BEGIN OPENSSH PRIVATE KEY-----
+        \\b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+        \\QyNTUxOQAAACDa0B8m
+        \\-----END OPENSSH PRIVATE KEY-----
+        \\done
+        \\
+    ;
+    const r = try trimAll(200, input, 5);
+    defer testing.allocator.free(r.text);
+    try testing.expectEqualStrings(
+        \\export GROQ_API_KEY=[REDACTED]
+        \\ok
+        \\-----BEGIN OPENSSH PRIVATE KEY-----
+        \\[REDACTED]
+        \\[REDACTED]
+        \\-----END OPENSSH PRIVATE KEY-----
+        \\done
+        \\
+    , r.text);
+    try testing.expectEqual(@as(usize, 2), r.redacted);
 }

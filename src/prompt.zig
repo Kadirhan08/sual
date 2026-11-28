@@ -25,8 +25,36 @@ const without_tool =
     \\
 ;
 
-pub fn system(can_propose: bool) []const u8 {
-    return if (can_propose) base ++ with_tool else base ++ without_tool;
+/// Facts about the user's session. Each one is left out when unknown.
+pub const Context = struct {
+    /// The working directory, with the home directory written as `~`.
+    cwd: ?[]const u8 = null,
+    /// The distribution, such as "Ubuntu 24.04 LTS".
+    distro: ?[]const u8 = null,
+    /// The command line the user ran before asking. Already redacted.
+    last_command: ?[]const u8 = null,
+    last_status: ?u8 = null,
+};
+
+/// The system prompt. With `context`, the facts about the session follow
+/// the instructions.
+pub fn system(arena: Allocator, can_propose: bool, context: ?Context) Allocator.Error![]const u8 {
+    const instructions = if (can_propose) base ++ with_tool else base ++ without_tool;
+    const c = context orelse return instructions;
+    if (c.cwd == null and c.distro == null and c.last_command == null) return instructions;
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, instructions);
+    try out.appendSlice(arena, "\nFacts about the user's session:\n");
+    if (c.distro) |d| try out.print(arena, "- System: {s}\n", .{d});
+    if (c.cwd) |d| try out.print(arena, "- Working directory: {s}\n", .{d});
+    if (c.last_command) |cmd| {
+        try out.print(arena, "- The command the user ran last: {s}\n", .{cmd});
+        if (c.last_status) |status| {
+            try out.print(arena, "- Its exit status: {d}{s}\n", .{ status, if (status == 0) " (success)" else " (failure)" });
+        }
+    }
+    return out.items;
 }
 
 /// The text sent back for each proposal when the conversation continues.
@@ -36,6 +64,8 @@ pub const Piped = struct {
     text: []const u8,
     total_lines: usize,
     removed_lines: usize,
+    /// How many secrets were replaced with `[REDACTED]`.
+    redacted: usize = 0,
 };
 
 /// Builds the first user message. Piped output, and the command line that
@@ -73,9 +103,34 @@ pub fn firstUserMessage(
 const testing = std.testing;
 
 test "system prompt mentions the tool only when it is available" {
-    try testing.expect(std.mem.indexOf(u8, system(true), "propose_command") != null);
-    try testing.expect(std.mem.indexOf(u8, system(false), "propose_command") == null);
-    try testing.expect(std.mem.indexOf(u8, system(false), "cannot propose commands") != null);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(std.mem.indexOf(u8, try system(arena, true, null), "propose_command") != null);
+    try testing.expect(std.mem.indexOf(u8, try system(arena, false, null), "propose_command") == null);
+    try testing.expect(std.mem.indexOf(u8, try system(arena, false, null), "cannot propose commands") != null);
+}
+
+test "system prompt with context" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const s = try system(arena, true, .{
+        .cwd = "~/src/app",
+        .distro = "Fedora Linux 41",
+        .last_command = "make test",
+        .last_status = 2,
+    });
+    try testing.expect(std.mem.endsWith(u8, s,
+        \\Facts about the user's session:
+        \\- System: Fedora Linux 41
+        \\- Working directory: ~/src/app
+        \\- The command the user ran last: make test
+        \\- Its exit status: 2 (failure)
+        \\
+    ));
+    // Nothing known: the plain instructions.
+    try testing.expectEqualStrings(try system(arena, true, null), try system(arena, true, .{}));
 }
 
 test "first message without piped output is the question" {

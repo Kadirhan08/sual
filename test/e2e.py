@@ -28,6 +28,8 @@ import time
 import fcntl
 import termios
 
+import base64
+
 import pyte
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +49,13 @@ class Failure(Exception):
     pass
 
 
+def write_config(path, text, mode=0o600):
+    """Writes a config file, private by default, as the README says."""
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
 class Skip(Exception):
     pass
 
@@ -59,11 +68,12 @@ class Terminal:
         self.cols, self.rows = cols, rows
         self.screen = pyte.Screen(cols, rows)
         self.stream = pyte.ByteStream(self.screen)
+        # Everything the terminal received, for sequences pyte ignores.
+        self.raw = bytearray()
 
         config_dir = os.path.join(home, ".config", "sual")
         os.makedirs(config_dir, exist_ok=True)
-        with open(os.path.join(config_dir, "config"), "w") as f:
-            f.write(f"api_key = {api_key}\nbase_url = http://127.0.0.1:{port}/v1\n")
+        write_config(os.path.join(config_dir, "config"), f"api_key = {api_key}\nbase_url = http://127.0.0.1:{port}/v1\n")
         runtime = os.path.join(home, "run")
         os.makedirs(runtime, mode=0o700, exist_ok=True)
         rc = os.path.join(home, "bashrc")
@@ -103,6 +113,7 @@ class Terminal:
                 return
             if not data:
                 return
+            self.raw += data
             self.stream.feed(data)
             timeout = 0.02
 
@@ -199,8 +210,7 @@ class Tmux:
 
         config_dir = os.path.join(home, ".config", "sual")
         os.makedirs(config_dir, exist_ok=True)
-        with open(os.path.join(config_dir, "config"), "w") as f:
-            f.write(f"api_key = good-key\nbase_url = http://127.0.0.1:{port}/v1\n")
+        write_config(os.path.join(config_dir, "config"), f"api_key = good-key\nbase_url = http://127.0.0.1:{port}/v1\n")
         os.makedirs(self.runtime, mode=0o700, exist_ok=True)
 
         settings = f"PS1='{PROMPT}'\nHISTFILE={home}/history\nHISTCONTROL=\n"
@@ -613,8 +623,7 @@ def test_missing_api_key(ctx):
 def test_network_error(ctx):
     """A server that is not there shows an error and leaves no trace."""
     term = ctx.terminal()
-    with open(os.path.join(term.home, ".config", "sual", "config"), "w") as f:
-        f.write("api_key = k\nbase_url = http://127.0.0.1:9/v1\n")
+    write_config(os.path.join(term.home, ".config", "sual", "config"), "api_key = k\nbase_url = http://127.0.0.1:9/v1\n")
     term.send(CTRL_G)
     term.wait_text("enter: ask")
     term.send("hello\r")
@@ -740,8 +749,7 @@ def test_widget_without_terminal(ctx):
     home = tempfile.mkdtemp(prefix="sual-e2e-")
     ctx.homes.append(home)
     os.makedirs(os.path.join(home, ".config", "sual"))
-    with open(os.path.join(home, ".config", "sual", "config"), "w") as f:
-        f.write(f"api_key = good-key\nbase_url = http://127.0.0.1:{ctx.port}/v1\n")
+    write_config(os.path.join(home, ".config", "sual", "config"), f"api_key = good-key\nbase_url = http://127.0.0.1:{ctx.port}/v1\n")
     ctx.clear_requests()
     result = subprocess.run(
         [os.path.join(BIN_DIR, "sual"), "--widget", "--", "how do I list files"],
@@ -756,6 +764,133 @@ def test_widget_without_terminal(ctx):
     check(result.returncode != 0, "the exit status is 0")
     check("no terminal" in result.stderr, f"stderr is {result.stderr!r}")
     check(ctx.requests() == [], "a request was sent")
+
+
+def system_prompt(ctx):
+    return ctx.requests()[-1]["messages"][0]["content"]
+
+
+def test_context_from_typed_form(ctx):
+    """The model hears the directory and the previous command with its status."""
+    term = ctx.terminal()
+    term.run("false")
+    ctx.clear_requests()
+    term.send('sual "why did that fail"\r')
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    system = system_prompt(ctx)
+    check("- Working directory: ~\n" in system, f"no directory:\n{system}")
+    check("- The command the user ran last: false\n" in system, f"no last command:\n{system}")
+    check("- Its exit status: 1 (failure)\n" in system, f"no exit status:\n{system}")
+
+
+def test_context_from_key_binding(ctx):
+    """The key binding passes the previous command and its status."""
+    term = ctx.terminal()
+    term.run("ls /nope")
+    ctx.clear_requests()
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("why\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    system = system_prompt(ctx)
+    check("- The command the user ran last: ls /nope\n" in system, f"no last command:\n{system}")
+    check("- Its exit status: 2 (failure)\n" in system, f"no exit status:\n{system}")
+
+
+def test_context_off(ctx):
+    """`context = off` sends nothing about the session."""
+    term = ctx.terminal()
+    path = os.path.join(term.home, ".config", "sual", "config")
+    with open(path) as f:
+        text = f.read()
+    write_config(path, text + "context = off\n")
+    term.run("true")
+    ctx.clear_requests()
+    term.send("sual hello\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    check("Facts about" not in system_prompt(ctx), "context was sent")
+
+
+def test_secrets_are_redacted(ctx):
+    """Secrets in piped output and command lines never reach the server."""
+    term = ctx.terminal()
+    ctx.clear_requests()
+    term.send('printf "GITHUB_TOKEN=s3cr3tvalue\\nok\\n" | sual "what is this"\r')
+    term.wait_text("enter: use command")
+    check("replaced with [REDACTED] before sending" in term.text().replace("\n", " ").replace("│", ""),
+          f"no notice:\n{term.text()}")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    request = json.dumps(ctx.requests()[-1])
+    check("s3cr3tvalue" not in request, "the secret was sent")
+    check("GITHUB_TOKEN=[REDACTED]" in request, "the redacted line is missing")
+
+
+def test_piped_byte_limit(ctx):
+    """Long lines are cut to the byte limit, from the middle."""
+    term = ctx.terminal()
+    ctx.clear_requests()
+    term.send("yes " + "x" * 100 + ' | head -n 2000 | sual "what is this"\r')
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+    content = ctx.requests()[-1]["messages"][1]["content"]
+    check(len(content) < 34 * 1024, f"the input is {len(content)} bytes")
+    check("lines removed here by sual" in content, "no marker")
+
+
+def test_config_readable_by_others(ctx):
+    """A config file with the key that others can read gets a warning."""
+    term = ctx.terminal()
+    os.chmod(os.path.join(term.home, ".config", "sual", "config"), 0o644)
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    check("other users can read the API key" in term.text(), f"no warning:\n{term.text()}")
+    check("chmod 600" in term.text(), "no fix named")
+    term.send(ESC)
+    term.wait_gone(HINT)
+
+
+def test_expand_and_scroll(ctx):
+    """Ctrl+O shows the whole answer. Page Up scrolls back through it."""
+    term = ctx.terminal()
+    term.send("sual a long one\r")
+    term.wait_text("ctrl+o: more")
+    check("answer line 1\n" not in term.text() + "\n", "the start is shown already")
+    term.send(b"\x1b[5~")  # Page Up
+    term.wait_text("answer line 2 ")
+    check("answer line 12" not in term.text(), "Page Up did not scroll")
+    term.send(b"\x0f")  # Ctrl+O
+    term.wait_text("ctrl+o: less")
+    answer = [box(line) for line in term.used_lines() if box(line).startswith("answer line")]
+    check(answer == [f"answer line {n}" for n in range(1, 13)], f"answer rows: {answer!r}")
+    term.send(b"\x0f")
+    term.wait_text("ctrl+o: more")
+    term.send(ESC)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+    check_no_trace(term, [PROMPT + "sual a long one", PROMPT.rstrip()])
+
+
+def test_copy(ctx):
+    """Ctrl+Y sends the selected command to the clipboard with OSC 52."""
+    term = ctx.terminal()
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("how\r")
+    term.wait_text("enter: use command")
+    term.raw.clear()
+    term.send(b"\x19")  # Ctrl+Y
+    term.wait_text("copied the command")
+    expected = b"\x1b]52;c;" + base64.b64encode(b"echo picked-1 && cd /tmp") + b"\x07"
+    check(expected in term.raw, f"no OSC 52 sequence in {bytes(term.raw)[:200]!r}")
+    term.send(ESC)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
 
 
 # --- Tests inside tmux -----------------------------------------------------

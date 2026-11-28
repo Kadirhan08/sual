@@ -6,7 +6,8 @@
 #   1. Ctrl+G opens sual. A chosen command lands on the prompt line.
 #   2. A command chosen from a typed `sual ...` or `command | sual ...` is
 #      shown on a prompt-like line. Enter runs it in this shell.
-#   3. PS0 records each command line, so sual knows what was piped to it.
+#   3. PS0 records each command line and the exit status of the one before
+#      it, so sual knows what was piped to it and what ran last.
 
 if [[ $- != *i* ]]; then
   : # Not an interactive shell. There is nothing to set up.
@@ -18,10 +19,13 @@ else
   # --- Key binding ---------------------------------------------------------
 
   # Runs from readline, so nothing is typed and nothing enters history.
-  # sual draws on /dev/tty and prints the chosen command on stdout.
+  # sual draws on /dev/tty and prints the chosen command on stdout. The
+  # previous command and its exit status go to this call of sual only.
   __sual_widget() {
-    local __sual_out
-    __sual_out=$(command sual --widget -- "$READLINE_LINE") || return 0
+    local __sual_out __sual_last
+    __sual_last=$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null)
+    __sual_out=$(SUAL_LAST_COMMAND=$__sual_last SUAL_LAST_STATUS=${__sual_status-} \
+      command sual --widget -- "$READLINE_LINE") || return 0
     if [[ -n $__sual_out ]]; then
       READLINE_LINE=$__sual_out
       READLINE_POINT=${#__sual_out}
@@ -53,9 +57,13 @@ else
     export SUAL_STATE_DIR=$__sual_dir
 
     # PS0 is expanded after a command line is read and before it runs.
-    # Needs bash 4.4. Older versions ignore PS0.
+    # Needs bash 4.4. Older versions ignore PS0. The record holds the exit
+    # status of the previous command, then that command and this one.
     __sual_ps0() {
-      HISTTIMEFORMAT='' builtin history 1 >|"$__sual_dir/cmdline.$$"
+      {
+        printf '%s\n' "${__sual_status-}"
+        HISTTIMEFORMAT='' builtin history 2
+      } >|"$__sual_dir/cmdline.$$"
     } 2>/dev/null
 
     # Reads a chosen command, if sual saved one, and lets the user confirm
@@ -78,8 +86,9 @@ else
     }
 
     # The command runs from PROMPT_COMMAND itself, not from a function, so
-    # that it runs at the top level of the shell like a typed command.
-    __sual_hook='__sual_take && eval -- "$__sual_line"'
+    # that it runs at the top level of the shell like a typed command. The
+    # hook goes first, so that $? is still the status of the last command.
+    __sual_hook='__sual_status=$?; __sual_take && { eval -- "$__sual_line"; __sual_status=$?; }'
 
     if [[ ${PROMPT_COMMAND@a} == *a* ]] 2>/dev/null; then
       # PROMPT_COMMAND is an array (bash 5.1 or newer).

@@ -74,6 +74,8 @@ pub const Session = struct {
         io: Io,
         client: *chat.Client,
         options: chat.RequestOptions,
+        /// The system prompt, from `prompt.system`.
+        system: []const u8,
     ) Allocator.Error!Session {
         var s: Session = .{
             .arena = arena,
@@ -82,7 +84,7 @@ pub const Session = struct {
             .options = options,
             .shared = .{ .io = io, .gpa = arena },
         };
-        try s.messages.append(arena, .{ .role = .system, .content = prompt.system(options.with_tool) });
+        try s.messages.append(arena, .{ .role = .system, .content = system });
         return s;
     }
 
