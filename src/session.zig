@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const chat = @import("chat.zig");
 const prompt = @import("prompt.zig");
+const redact = @import("redact.zig");
 
 /// The state of the running request. The request task writes it and the
 /// UI reads it, both under `mutex`.
@@ -62,6 +63,9 @@ pub const Session = struct {
     messages: std.ArrayList(chat.Message) = .empty,
     piped: ?prompt.Piped = null,
     command_line: ?[]const u8 = null,
+    /// How many secrets were replaced with `[REDACTED]` in everything sent
+    /// so far: the starting count from the caller, plus the questions.
+    redacted: usize = 0,
 
     shared: Shared,
     parser: chat.StreamParser = undefined,
@@ -74,6 +78,8 @@ pub const Session = struct {
         io: Io,
         client: *chat.Client,
         options: chat.RequestOptions,
+        /// The system prompt, from `prompt.system`.
+        system: []const u8,
     ) Allocator.Error!Session {
         var s: Session = .{
             .arena = arena,
@@ -82,7 +88,7 @@ pub const Session = struct {
             .options = options,
             .shared = .{ .io = io, .gpa = arena },
         };
-        try s.messages.append(arena, .{ .role = .system, .content = prompt.system(options.with_tool) });
+        try s.messages.append(arena, .{ .role = .system, .content = system });
         return s;
     }
 
@@ -96,10 +102,11 @@ pub const Session = struct {
         s.turn_start = s.messages.items.len;
 
         const is_first = s.messages.items.len == 1;
+        const clean = try redact.text(s.arena, question, &s.redacted);
         const content = if (is_first)
-            try prompt.firstUserMessage(s.arena, question, s.piped, s.command_line)
+            try prompt.firstUserMessage(s.arena, clean, s.piped, s.command_line)
         else
-            try s.arena.dupe(u8, question);
+            clean;
         try s.messages.append(s.arena, .{ .role = .user, .content = content });
 
         var body: Io.Writer.Allocating = .init(s.arena);

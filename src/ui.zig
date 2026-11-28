@@ -24,6 +24,8 @@ pub const Options = struct {
     /// How many lines of the answer are shown.
     answer_lines: usize,
     look: Look = .{},
+    /// Short notes shown at the top of the box. Plain text.
+    notices: []const []const u8 = &.{},
 };
 
 const max_proposal_rows = 6;
@@ -172,6 +174,7 @@ const Palette = struct {
     spinner: []const u8 = "",
     failure: []const u8 = "",
     hint: []const u8 = "",
+    notice: []const u8 = "",
 
     const plain: Palette = .{};
 
@@ -185,6 +188,7 @@ const Palette = struct {
         .spinner = "\x1b[93m",
         .failure = "\x1b[91m",
         .hint = "\x1b[2m",
+        .notice = "\x1b[33m",
     };
 };
 
@@ -203,6 +207,10 @@ pub const Frame = struct {
     cursor_row: usize = 0,
     cursor_col: usize = 0,
     cursor_visible: bool = true,
+    /// How many answer lines are shown, and how far they are scrolled up
+    /// from the end. The UI uses them for paging.
+    body_rows: usize = 0,
+    scroll: usize = 0,
 
     fn row(f: *Frame, spans: []const Span) Allocator.Error!void {
         if (f.widths.items.len > 0) try f.bytes.appendSlice(f.gpa, "\r\n");
@@ -221,6 +229,22 @@ pub const Frame = struct {
         return f.widths.items.len;
     }
 };
+
+/// The notices to show: `fixed`, then how many secrets were redacted.
+pub fn noticeList(gpa: Allocator, fixed: []const []const u8, redacted: usize) Allocator.Error![]const []const u8 {
+    if (redacted == 0) return fixed;
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(gpa, fixed);
+    try list.append(gpa, try redactedNotice(gpa, redacted));
+    return list.items;
+}
+
+pub fn redactedNotice(gpa: Allocator, redacted: usize) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(gpa, "{d} secret{s} replaced with [REDACTED] before sending", .{
+        redacted,
+        if (redacted == 1) " was" else "s were",
+    });
+}
 
 /// `glyph`, `n` times.
 fn repeat(gpa: Allocator, glyph: []const u8, n: usize) Allocator.Error![]const u8 {
@@ -251,6 +275,16 @@ pub const View = struct {
     tick: usize = 0,
     answer_lines: usize = 6,
     look: Look = .{},
+    /// Short notes shown under the top border, such as "2 secrets were
+    /// redacted". They must be plain text.
+    notices: []const []const u8 = &.{},
+    /// Show as much of the answer as the screen allows.
+    expanded: bool = false,
+    /// How many answer lines are scrolled up from the end.
+    scroll: usize = 0,
+    /// A message in the bottom border in place of the key hints, such as
+    /// "copied". It lasts until the next key.
+    status: ?[]const u8 = null,
 
     /// Builds the frame for a terminal of `cols` by `term_rows`.
     ///
@@ -300,14 +334,18 @@ pub const View = struct {
         const fixed: usize = 2 + @as(usize, @intFromBool(has_input));
         const room = budget -| fixed;
         var proposal_rows = @min(v.proposals.items.len, max_proposal_rows);
-        var body_rows = @min(body.len, v.answer_lines);
+        var body_rows = @min(body.len, if (v.expanded) body.len else v.answer_lines);
         if (proposal_rows + body_rows > room) {
             body_rows = @min(body_rows, @max(room -| proposal_rows, @min(room, 1)));
             proposal_rows = @min(proposal_rows, room -| body_rows);
         }
+        // Notices only take rows that are left over.
+        var notice_lines: std.ArrayList([]const u8) = .empty;
+        for (v.notices) |notice| try notice_lines.appendSlice(gpa, try text.wrap(gpa, notice, inner));
+        const notice_rows = @min(notice_lines.items.len, room -| (body_rows + proposal_rows));
         // A line above the input, when there is something to set apart and
         // a row to spare.
-        const content_rows = body_rows + proposal_rows;
+        const content_rows = body_rows + proposal_rows + notice_rows;
         const divider = has_input and content_rows > 0 and content_rows < room;
 
         const spaces = try repeat(gpa, " ", inner);
@@ -341,8 +379,25 @@ pub const View = struct {
             try f.row(spans.items);
         }
 
-        // An error shows its start. An answer shows its end.
-        const body_start = if (v.failure != null) 0 else body.len - body_rows;
+        for (notice_lines.items[0..notice_rows]) |line| {
+            try f.row(&.{
+                left,
+                .{ .style = p.notice, .text = line },
+                .{ .text = spaces[0 .. inner - text.width(line)] },
+                right,
+            });
+        }
+
+        // An error shows its start. An answer shows its end, or a part
+        // further up when it is scrolled.
+        const max_scroll = body.len - body_rows;
+        const scroll = if (v.failure != null) 0 else @min(v.scroll, max_scroll);
+        const body_start = if (v.failure != null) 0 else max_scroll - scroll;
+        f.body_rows = body_rows;
+        f.scroll = scroll;
+        // Whether Ctrl+O would change what is shown.
+        const can_expand = body.len > body_rows or (v.expanded and body.len > v.answer_lines);
+        const expand_hint = if (v.expanded) "ctrl+o: less" else "ctrl+o: more";
         for (body[body_start..][0..body_rows]) |line| {
             if (spinning) {
                 const spin = g.spinner[(v.tick / 2) % g.spinner.len];
@@ -413,18 +468,30 @@ pub const View = struct {
 
         // The bottom border, with the key hints in it. When they do not
         // all fit, the ones in the middle go first.
-        const hints: []const []const u8 = switch (v.state) {
-            .waiting => &.{"esc: stop"},
-            .asking => &.{ "enter: ask", "esc: quit" },
-            .answered => if (!v.editor.isBlank())
-                &.{ "enter: ask", "esc: quit" }
-            else if (v.proposals.items.len > 1)
-                &.{ "enter: use command", "up/down: select", "type: follow up", "esc: quit" }
-            else if (v.proposals.items.len == 1)
-                &.{ "enter: use command", "type: follow up", "esc: quit" }
-            else
-                &.{ "type: follow up", "esc: quit" },
-        };
+        // The most useful hints come first.
+        var hint_list: std.ArrayList([]const u8) = .empty;
+        if (v.status) |status| {
+            try hint_list.appendSlice(gpa, &.{ status, "esc: quit" });
+        } else switch (v.state) {
+            .waiting => {
+                if (can_expand) try hint_list.append(gpa, expand_hint);
+                try hint_list.append(gpa, "esc: stop");
+            },
+            .asking => try hint_list.appendSlice(gpa, &.{ "enter: ask", "esc: quit" }),
+            .answered => if (!v.editor.isBlank()) {
+                try hint_list.appendSlice(gpa, &.{ "enter: ask", "esc: quit" });
+            } else {
+                const n = v.proposals.items.len;
+                if (n > 0) try hint_list.append(gpa, "enter: use command");
+                if (n > 1) try hint_list.append(gpa, "up/down: select");
+                if (can_expand) try hint_list.append(gpa, expand_hint);
+                try hint_list.append(gpa, "type: follow up");
+                const has_answer = std.mem.trim(u8, v.answer.items, " \t\r\n").len > 0;
+                if (n > 0 or has_answer) try hint_list.append(gpa, "ctrl+y: copy");
+                try hint_list.append(gpa, "esc: quit");
+            },
+        }
+        const hints = hint_list.items;
         var hint: std.ArrayList(u8) = .empty;
         var dropped: usize = 0;
         while (true) : (dropped += 1) {
@@ -476,6 +543,11 @@ pub const Ui = struct {
     drawn_cols: usize = 0,
     drawn_rows: usize = 0,
     needs_draw: bool = true,
+    /// How many answer lines the last frame showed. A page is one less.
+    shown_body_rows: usize = 0,
+    /// The notices from the caller. The redaction notice is added to them
+    /// on every frame, because a follow-up question can raise the count.
+    notices: []const []const u8 = &.{},
 
     pub fn init(arena: Allocator, gpa: Allocator, tty: *Tty, session: *Session, options: Options) Ui {
         return .{
@@ -484,6 +556,7 @@ pub const Ui = struct {
             .tty = tty,
             .session = session,
             .view = .{ .answer_lines = options.answer_lines, .look = options.look },
+            .notices = options.notices,
         };
     }
 
@@ -532,6 +605,7 @@ pub const Ui = struct {
         v.selected = 0;
         v.failure = null;
         v.tick = 0;
+        v.scroll = 0;
         ui.needs_draw = true;
         try ui.session.ask(v.question);
         v.state = .waiting;
@@ -555,9 +629,47 @@ pub const Ui = struct {
         }
     }
 
+    /// Keys that change which part of the answer is shown. Returns false
+    /// when the key is not one of them.
+    fn handleViewKey(ui: *Ui, key: Key) bool {
+        const v = &ui.view;
+        const page = @max(1, ui.shown_body_rows -| 1);
+        switch (key) {
+            .ctrl_o => {
+                v.expanded = !v.expanded;
+                v.scroll = 0;
+            },
+            .page_up => v.scroll += page,
+            .page_down => v.scroll -|= page,
+            else => return false,
+        }
+        return true;
+    }
+
+    /// Copies the selected command, or the answer when there are no
+    /// commands, to the clipboard with OSC 52. The terminal does the rest.
+    fn copy(ui: *Ui) Allocator.Error!void {
+        const v = &ui.view;
+        const content = if (v.proposals.items.len > 0)
+            v.proposals.items[v.selected]
+        else
+            std.mem.trim(u8, try text.sanitize(ui.arena, v.answer.items, true), " \t\r\n");
+        if (content.len == 0) {
+            v.status = "nothing to copy";
+            return;
+        }
+        const encoder = std.base64.standard.Encoder;
+        const encoded = try ui.arena.alloc(u8, encoder.calcSize(content.len));
+        const sequence = try std.fmt.allocPrint(ui.arena, "\x1b]52;c;{s}\x07", .{encoder.encode(encoded, content)});
+        ui.tty.write(sequence);
+        v.status = if (v.proposals.items.len > 0) "copied the command" else "copied the answer";
+    }
+
     fn handleKey(ui: *Ui, key: Key) Allocator.Error!?Outcome {
         const v = &ui.view;
         ui.needs_draw = true;
+        v.status = null;
+        if (ui.handleViewKey(key)) return null;
 
         if (v.state == .waiting) {
             switch (key) {
@@ -592,10 +704,16 @@ pub const Ui = struct {
             },
             .up, .shift_tab => if (count > 0) {
                 v.selected = if (v.selected == 0) count - 1 else v.selected - 1;
+            } else if (key == .up) {
+                // With no commands to select, the arrows scroll the answer.
+                v.scroll += 1;
             },
             .down, .tab => if (count > 0) {
                 v.selected = (v.selected + 1) % count;
+            } else if (key == .down) {
+                v.scroll -|= 1;
             },
+            .ctrl_y => try ui.copy(),
             else => _ = try v.editor.handle(ui.arena, key),
         }
         return null;
@@ -622,6 +740,7 @@ pub const Ui = struct {
     fn draw(ui: *Ui, size: tty_mod.Size) Allocator.Error!void {
         _ = ui.frame_arena.reset(.retain_capacity);
         const gpa = ui.frame_arena.allocator();
+        ui.view.notices = try noticeList(gpa, ui.notices, ui.session.redacted);
         const f = try ui.view.frame(gpa, size.cols, size.rows);
 
         var out: std.ArrayList(u8) = .empty;
@@ -642,6 +761,9 @@ pub const Ui = struct {
         ui.drawn_cols = size.cols;
         ui.drawn_rows = size.rows;
         ui.needs_draw = false;
+        // The frame clamps the scroll to what the answer has.
+        ui.view.scroll = f.scroll;
+        ui.shown_body_rows = f.body_rows;
     }
 
     /// Stops any running request and erases the region. The cursor goes
@@ -847,4 +969,96 @@ test "narrow terminals do not overflow" {
         f = try empty.frame(gpa, cols, 24);
         for (f.widths.items) |w| try testing.expectEqual(@max(cols, 12) - 1, w);
     }
+}
+
+test "notices, expanding and scrolling" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    var v: View = .{ .state = .answered, .question = "q", .answer_lines = 3, .notices = &.{"2 secrets were replaced"} };
+    for (1..13) |i| try v.answer.print(gpa, "line {d}\n", .{i});
+
+    var f = try v.frame(gpa, 81, 24);
+    var rows = try plainRows(gpa, &f);
+    try testing.expectEqualStrings("2 secrets were replaced", std.mem.trimEnd(u8, rows[1][4 .. rows[1].len - 4], " "));
+    try testing.expect(std.mem.startsWith(u8, rows[2], "│ line 10 "));
+    try testing.expect(std.mem.startsWith(u8, rows[4], "│ line 12 "));
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+o: more") != null);
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+y: copy") != null);
+    try testing.expectEqual(@as(usize, 3), f.body_rows);
+
+    // Scrolled up two lines.
+    v.scroll = 2;
+    f = try v.frame(gpa, 81, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.startsWith(u8, rows[2], "│ line 8 "));
+    try testing.expectEqual(@as(usize, 2), f.scroll);
+
+    // Too far: the frame stops at the start of the answer.
+    v.scroll = 100;
+    f = try v.frame(gpa, 81, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.startsWith(u8, rows[2], "│ line 1 "));
+    try testing.expectEqual(@as(usize, 9), f.scroll);
+
+    // Expanded: the whole answer fits.
+    v.scroll = 0;
+    v.expanded = true;
+    f = try v.frame(gpa, 81, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expectEqual(@as(usize, 12), f.body_rows);
+    try testing.expect(std.mem.startsWith(u8, rows[2], "│ line 1 "));
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+o: less") != null);
+
+    // A status message replaces the hints.
+    v.status = "copied the answer";
+    f = try v.frame(gpa, 81, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.startsWith(u8, rows[rows.len - 1], "╰─ copied the answer   esc: quit ─"));
+}
+
+test "a long notice wraps, and notices give way to the answer" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    var v: View = .{ .state = .asking, .notices = &.{"other users can read the API key in /home/someone/.config/sual/config"} };
+    var f = try v.frame(gpa, 41, 24);
+    var rows = try plainRows(gpa, &f);
+    try testing.expectEqual(@as(usize, 6), rows.len);
+    try testing.expectEqualStrings("│ other users can read the API key in  │", rows[1]);
+    try testing.expectEqualStrings("│ /home/someone/.config/sual/config    │", rows[2]);
+
+    // On a tiny screen the notices go first.
+    v.state = .answered;
+    try v.answer.appendSlice(gpa, "an answer");
+    f = try v.frame(gpa, 41, 5);
+    rows = try plainRows(gpa, &f);
+    try testing.expect(f.rows() <= 4);
+    try testing.expectEqualStrings("│ an answer                            │", rows[1]);
+}
+
+test "the copy hint needs something to copy" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    var v: View = .{ .state = .answered, .question = "q" };
+    var f = try v.frame(gpa, 81, 24);
+    var rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.indexOf(u8, rows[1], "(no answer)") != null);
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+y") == null);
+    try v.answer.appendSlice(gpa, "an answer");
+    f = try v.frame(gpa, 81, 24);
+    rows = try plainRows(gpa, &f);
+    try testing.expect(std.mem.indexOf(u8, rows[rows.len - 1], "ctrl+y: copy") != null);
+}
+
+test "the redaction notice" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const fixed = [_][]const u8{"config warning"};
+    try testing.expectEqual(@as(usize, 1), (try noticeList(gpa, &fixed, 0)).len);
+    const two = try noticeList(gpa, &fixed, 1);
+    try testing.expectEqualStrings("1 secret was replaced with [REDACTED] before sending", two[1]);
+    try testing.expectEqualStrings("3 secrets were replaced with [REDACTED] before sending", try redactedNotice(gpa, 3));
 }

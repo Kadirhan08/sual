@@ -1,0 +1,85 @@
+name: Release
+
+# Push a tag such as v0.2.0 to build static binaries and publish a GitHub
+# release with them. The tag must match `.version` in build.zig.zon.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tests and the build do not need the token afterwards.
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig and pyte
+        run: pip install ziglang==0.17.1 pyte==0.8.2
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Check the tag against the version
+        run: |
+          version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version in build.zig.zon" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          python -m ziglang fmt --check build.zig build.zig.zon src
+          python -m ziglang build test
+          python -m ziglang build
+          python test/e2e.py
+
+      # sual does not link libc, so the binaries are static and run on any
+      # Linux of the same architecture.
+      - name: Build
+        run: |
+          mkdir -p dist
+          for arch in x86_64 aarch64; do
+            python -m ziglang build -Dtarget=$arch-linux -Doptimize=safe --prefix "out-$arch"
+            name="sual-$GITHUB_REF_NAME-$arch-linux"
+            mkdir "$name"
+            cp "out-$arch/bin/sual" README.md "$name/"
+            tar -czf "dist/$name.tar.gz" "$name"
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Only this job can write to the repository. It runs no code from it.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "sual $GITHUB_REF_NAME" --generate-notes

@@ -1,10 +1,21 @@
 const std = @import("std");
 
-const version = "0.1.0";
+/// The version lives in build.zig.zon only.
+const version = @import("build.zig.zon").version;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // Like b.standardOptimizeOption, but defaults to `safe` instead of `debug`.
+    // Use -Doptimize=debug for development builds.
+    const optimize: std.builtin.Optimize = b.option(
+        std.builtin.Optimize,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: safe)",
+    ) orelse switch (b.graph.release_mode) {
+        .off, .any, .safe => .safe,
+        .fast => .fast,
+        .small => .small,
+    };
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);

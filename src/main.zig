@@ -13,6 +13,7 @@ const build_options = @import("build_options");
 const chat = @import("chat.zig");
 const config_mod = @import("config.zig");
 const prompt = @import("prompt.zig");
+const redact = @import("redact.zig");
 const session_mod = @import("session.zig");
 const text = @import("text.zig");
 const trim = @import("trim.zig");
@@ -25,6 +26,10 @@ const init_bash = @embedFile("init.bash");
 /// be placed on the prompt line of the shell with this process ID.
 const shell_pid_env = "SUAL_SHELL_PID";
 const state_dir_env = "SUAL_STATE_DIR";
+/// Set by the key binding for this call only: the previous command line,
+/// as `history 1` prints it, and its exit status.
+const last_command_env = "SUAL_LAST_COMMAND";
+const last_status_env = "SUAL_LAST_STATUS";
 
 const usage =
     \\sual - quick LLM help for terminal work
@@ -155,8 +160,15 @@ fn isTty(fd: posix.fd_t) bool {
     return true;
 }
 
-/// Loads the config file, then the environment on top of it.
-fn loadConfig(arena: Allocator, io: Io, env: *const std.process.Environ.Map, path: ?[]const u8) !config_mod.Config {
+/// Loads the config file, then the environment on top of it. `warning` is
+/// set when the file holds the API key and other users can read it.
+fn loadConfig(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    path: ?[]const u8,
+    warning: *?[]const u8,
+) !config_mod.Config {
     var config: config_mod.Config = .{};
     if (path) |p| {
         if (Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(1024 * 1024))) |contents| {
@@ -168,6 +180,18 @@ fn loadConfig(arena: Allocator, io: Io, env: *const std.process.Environ.Map, pat
                     return error.Reported;
                 },
             };
+            if (config.api_key != null) {
+                if (Io.Dir.cwd().statFile(io, p, .{})) |stat| {
+                    const mode = stat.permissions.toMode();
+                    if (mode & 0o044 != 0) {
+                        warning.* = try std.fmt.allocPrint(
+                            arena,
+                            "other users can read the API key in {s}. Fix it with: chmod 600 {s}",
+                            .{ p, p },
+                        );
+                    }
+                } else |_| {}
+            }
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => {
@@ -181,8 +205,8 @@ fn loadConfig(arena: Allocator, io: Io, env: *const std.process.Environ.Map, pat
 }
 
 /// Reads all of stdin through the trimmer. The text is copied into `arena`.
-fn readPiped(arena: Allocator, gpa: Allocator, keep: usize) !prompt.Piped {
-    var trimmer: trim.Trimmer = try .init(gpa, keep);
+fn readPiped(arena: Allocator, gpa: Allocator, keep: usize, max_bytes: usize) !prompt.Piped {
+    var trimmer: trim.Trimmer = try .init(gpa, keep, max_bytes);
     defer trimmer.deinit();
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
@@ -197,7 +221,12 @@ fn readPiped(arena: Allocator, gpa: Allocator, keep: usize) !prompt.Piped {
     }
     const result = try trimmer.finish();
     defer gpa.free(result.text);
-    return .{ .text = try arena.dupe(u8, result.text), .total_lines = result.total_lines, .removed_lines = result.removed_lines };
+    return .{
+        .text = try arena.dupe(u8, result.text),
+        .total_lines = result.total_lines,
+        .removed_lines = result.removed_lines,
+        .redacted = result.redacted,
+    };
 }
 
 /// Where the shell integration keeps its files for this shell.
@@ -241,14 +270,14 @@ const Hooks = struct {
         return false;
     }
 
-    /// The command line that is running now, as the `PS0` hook recorded it.
-    fn commandLine(h: Hooks, arena: Allocator, io: Io) ?[]const u8 {
-        const raw = Io.Dir.cwd().readFileAlloc(io, h.command_line_path, arena, .limited(64 * 1024)) catch return null;
-        const line = stripHistoryNumber(raw);
-        // The record comes from `history 1`. With some history settings it
-        // can be an older line. The line that runs sual names sual.
-        if (std.mem.indexOf(u8, line, "sual") == null) return null;
-        return text.sanitize(arena, line, true) catch null;
+    /// What the `PS0` hook recorded when the command line that runs sual
+    /// started.
+    fn record(h: Hooks, arena: Allocator, io: Io) Allocator.Error!Record {
+        const raw = Io.Dir.cwd().readFileAlloc(io, h.command_line_path, arena, .limited(64 * 1024)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{},
+        };
+        return parseRecord(arena, raw);
     }
 
     /// Saves the chosen command for the `PROMPT_COMMAND` hook.
@@ -279,6 +308,111 @@ const Hooks = struct {
         }, 0o600);
     }
 };
+
+/// The `PS0` hook writes `#sual STATUS PREVIOUS_SAVED CURRENT_SAVED` on the
+/// first line, then the output of `history 2`. STATUS is the exit status of the
+/// previous command, or `-`. The two flags say whether the previous command
+/// line and the running one were saved to history. Only when both were is
+/// the first entry of `history 2` the previous command.
+const Record = struct {
+    status: ?u8 = null,
+    previous: ?[]const u8 = null,
+    current: ?[]const u8 = null,
+};
+
+fn parseRecord(arena: Allocator, raw: []const u8) Allocator.Error!Record {
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
+    var status: ?u8 = null;
+    // Without the flags, as from an older integration, the previous
+    // command cannot be checked, so it is not used.
+    var previous_saved = false;
+    var entries: std.ArrayList(std.ArrayList(u8)) = .empty;
+
+    var first = true;
+    while (lines.next()) |line| {
+        defer first = false;
+        if (first and std.mem.startsWith(u8, line, "#sual ")) {
+            var fields = std.mem.tokenizeAny(u8, line["#sual ".len..], " \t\r");
+            const status_text = fields.next() orelse "-";
+            const previous_flag = fields.next() orelse continue;
+            const current_flag = fields.next() orelse continue;
+            // The running line is not in history: `history 2` shows older
+            // lines, and none of them can be trusted.
+            if (!std.mem.eql(u8, current_flag, "1")) return .{};
+            previous_saved = std.mem.eql(u8, previous_flag, "1");
+            status = std.fmt.parseInt(u8, status_text, 10) catch null;
+            continue;
+        }
+        // The previous build wrote the status alone on the first line.
+        if (first and !isHistoryEntry(line)) continue;
+        if (isHistoryEntry(line) or entries.items.len == 0) {
+            try entries.append(arena, .empty);
+            try entries.items[entries.items.len - 1].appendSlice(arena, stripHistoryNumber(line));
+        } else {
+            // A command line with several lines.
+            const entry = &entries.items[entries.items.len - 1];
+            try entry.append(arena, '\n');
+            try entry.appendSlice(arena, line);
+        }
+    }
+    if (entries.items.len == 0) return .{};
+    const current = entries.items[entries.items.len - 1].items;
+    // With some history settings, `history` leaves out the line that runs
+    // sual. Then the record cannot be matched to it. That line names sual.
+    if (std.mem.indexOf(u8, current, "sual") == null) return .{};
+    const previous = if (previous_saved and entries.items.len >= 2) entries.items[entries.items.len - 2].items else null;
+    return .{
+        .status = if (previous != null) status else null,
+        .previous = previous,
+        .current = try text.sanitize(arena, current, true),
+    };
+}
+
+/// `history` prints each entry as `  123  command` or `  123* command`.
+fn isHistoryEntry(line: []const u8) bool {
+    const s = std.mem.trimStart(u8, line, " ");
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    if (i == 0) return false;
+    if (i < s.len and s[i] == '*') i += 1;
+    return i < s.len and s[i] == ' ';
+}
+
+/// The working directory, with the home directory written as `~`.
+fn currentDir(arena: Allocator, env: *const std.process.Environ.Map) Allocator.Error!?[]const u8 {
+    var buf: [4096]u8 = undefined;
+    const rc = linux.getcwd(&buf, buf.len);
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+    const dir = std.mem.sliceTo(buf[0..rc], 0);
+    if (env.get("HOME")) |home| {
+        const h = std.mem.trimEnd(u8, home, "/");
+        if (h.len > 0 and std.mem.startsWith(u8, dir, h) and (dir.len == h.len or dir[h.len] == '/')) {
+            return try text.sanitize(arena, try std.fmt.allocPrint(arena, "~{s}", .{dir[h.len..]}), false);
+        }
+    }
+    return try text.sanitize(arena, dir, false);
+}
+
+/// `PRETTY_NAME` from `/etc/os-release`, such as "Ubuntu 24.04 LTS".
+fn distroName(arena: Allocator, io: Io) Allocator.Error!?[]const u8 {
+    const contents = Io.Dir.cwd().readFileAlloc(io, "/etc/os-release", arena, .limited(64 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return parseOsRelease(arena, contents);
+}
+
+fn parseOsRelease(arena: Allocator, contents: []const u8) Allocator.Error!?[]const u8 {
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+    while (lines.next()) |line| {
+        const prefix = "PRETTY_NAME=";
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        const value = std.mem.trim(u8, std.mem.trim(u8, line[prefix.len..], " \t\r"), "\"'");
+        if (value.len == 0) return null;
+        return try text.sanitize(arena, value, false);
+    }
+    return null;
+}
 
 /// The parent of process `pid`, from `/proc/<pid>/stat`.
 fn parentOf(pid: linux.pid_t) ?linux.pid_t {
@@ -345,10 +479,11 @@ fn runPlain(
     arena: Allocator,
     client: *chat.Client,
     options: chat.RequestOptions,
+    system: []const u8,
     first_message: []const u8,
 ) !u8 {
     const messages = [_]chat.Message{
-        .{ .role = .system, .content = prompt.system(false) },
+        .{ .role = .system, .content = system },
         .{ .role = .user, .content = first_message },
     };
     var body: Io.Writer.Allocating = .init(arena);
@@ -400,11 +535,18 @@ pub fn main(init: std.process.Init) !u8 {
         .ask => |a| a,
     };
 
+    // Short notes for the user, shown in the box, or on stderr when there
+    // is no terminal.
+    var notices: std.ArrayList([]const u8) = .empty;
+
     const config_path = try config_mod.filePath(arena, env);
-    const config = loadConfig(arena, io, env, config_path) catch |err| switch (err) {
+    var config_warning: ?[]const u8 = null;
+    const config = loadConfig(arena, io, env, config_path, &config_warning) catch |err| switch (err) {
         error.Reported => return 1,
         else => |e| return e,
     };
+    // The path comes from the environment, so it is cleaned for display.
+    if (config_warning) |w| try notices.append(arena, try text.sanitize(arena, w, false));
     const api_key = config.api_key orelse return fail(
         arena,
         "no API key. Set the {s} environment variable, or add `api_key = ...` to {s}",
@@ -412,8 +554,10 @@ pub fn main(init: std.process.Init) !u8 {
     );
 
     // Anything on stdin that is not a terminal is output to show the model.
-    const piped: ?prompt.Piped = if (isTty(0)) null else try readPiped(arena, init.gpa, config.pipe_lines);
+    const piped: ?prompt.Piped = if (isTty(0)) null else try readPiped(arena, init.gpa, config.pipe_lines, config.pipe_bytes);
     const has_piped = piped != null and piped.?.text.len > 0;
+    // Secrets in the command lines that are sent along count too.
+    var redacted: usize = if (piped) |p| p.redacted else 0;
 
     // Proposals are shown only when a chosen command can be placed on the
     // prompt line: from the key binding, or through the shell hooks.
@@ -426,7 +570,27 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     const can_propose = ask.widget or hooks != null;
-    const command_line = if (has_piped and hooks != null) hooks.?.commandLine(arena, io) else null;
+
+    // What the hooks recorded. The key binding passes the previous command
+    // itself, because no command line runs sual then.
+    var rec: Record = .{};
+    if (ask.widget) {
+        if (env.get(last_command_env)) |line| {
+            const stripped = stripHistoryNumber(line);
+            if (stripped.len > 0) rec.previous = stripped;
+        }
+        if (env.get(last_status_env)) |status| rec.status = std.fmt.parseInt(u8, status, 10) catch null;
+    } else if (hooks) |h| {
+        if (has_piped or config.context) rec = try h.record(arena, io);
+    }
+    const command_line = if (has_piped and rec.current != null) try redact.text(arena, rec.current.?, &redacted) else null;
+
+    const context: ?prompt.Context = if (config.context) .{
+        .cwd = try currentDir(arena, env),
+        .distro = try distroName(arena, io),
+        .last_command = if (rec.previous) |line| try redact.text(arena, try text.sanitize(arena, line, true), &redacted) else null,
+        .last_status = if (rec.previous != null) rec.status else null,
+    } else null;
 
     var client: chat.Client = try .init(arena, init.gpa, io, config.base_url, api_key);
     defer client.deinit();
@@ -437,12 +601,15 @@ pub fn main(init: std.process.Init) !u8 {
         if (ask.widget) return fail(arena, "no terminal to draw on", .{});
         // No terminal: print the answer and leave.
         if (ask.question.len == 0) return fail(arena, "no terminal to ask on. Pass the question as an argument", .{});
-        const first = try prompt.firstUserMessage(arena, ask.question, piped, command_line);
+        const question = try redact.text(arena, ask.question, &redacted);
+        if (redacted > 0) try notices.append(arena, try ui_mod.redactedNotice(arena, redacted));
+        for (notices.items) |notice| _ = fail(arena, "{s}", .{notice});
+        const first = try prompt.firstUserMessage(arena, question, piped, command_line);
         return runPlain(arena, &client, .{
             .model = config.model,
             .effort = config.thinking.effort(),
             .with_tool = false,
-        }, first);
+        }, try prompt.system(arena, false, context), first);
     };
     defer tty.close();
 
@@ -450,14 +617,16 @@ pub fn main(init: std.process.Init) !u8 {
         .model = config.model,
         .effort = config.thinking.effort(),
         .with_tool = can_propose,
-    });
+    }, try prompt.system(arena, can_propose, context));
     session.piped = piped;
+    session.redacted = redacted;
     session.command_line = command_line;
 
     tty.enterRaw() catch return fail(arena, "cannot use the terminal", .{});
     var ui: ui_mod.Ui = .init(arena, init.gpa, &tty, &session, .{
         .answer_lines = config.answer_lines,
         .look = .{ .color = wantsColor(env), .unicode = wantsUnicode(env) },
+        .notices = notices.items,
     });
     defer ui.deinit();
 
@@ -489,6 +658,7 @@ test {
     _ = session_mod;
     _ = text;
     _ = trim;
+    _ = redact;
     _ = tty_mod;
     _ = ui_mod;
 }
@@ -567,4 +737,63 @@ test "history number is stripped" {
     try testing.expectEqualStrings("ls | sual", stripHistoryNumber("   12* ls | sual"));
     try testing.expectEqualStrings("ls | sual", stripHistoryNumber("ls | sual"));
     try testing.expectEqualStrings("", stripHistoryNumber(" \n"));
+}
+
+test "the hooks' record" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const full = try parseRecord(arena, "#sual 2 1 1\n  500  make test\n  501  make 2>&1 | sual why\n");
+    try testing.expectEqual(@as(?u8, 2), full.status);
+    try testing.expectEqualStrings("make test", full.previous.?);
+    try testing.expectEqualStrings("make 2>&1 | sual why", full.current.?);
+
+    // The previous line was not saved (a leading space, ignoredups...), so
+    // the entry before this one is an older command. Its status is not
+    // the one recorded.
+    const hidden = try parseRecord(arena, "#sual 4 0 1\n  500  (exit 3)\n  501  sual why\n");
+    try testing.expect(hidden.previous == null and hidden.status == null);
+    try testing.expectEqualStrings("sual why", hidden.current.?);
+
+    // The running line was not saved: nothing in the record is about it.
+    const unsaved = try parseRecord(arena, "#sual 0 1 0\n  500  (exit 3)\n  501  echo sual q\n");
+    try testing.expect(unsaved.current == null and unsaved.previous == null);
+
+    // No status known, as when another hook ran first.
+    const unknown = try parseRecord(arena, "#sual - 1 1\n  500  make\n  501  sual why\n");
+    try testing.expectEqual(@as(?u8, null), unknown.status);
+    try testing.expectEqualStrings("make", unknown.previous.?);
+
+    // The record of a shell with the integration of the previous build:
+    // the status alone. The previous command cannot be checked.
+    const bare = try parseRecord(arena, "2\n  500  make\n  501  sual why\n");
+    try testing.expect(bare.previous == null and bare.status == null);
+    try testing.expectEqualStrings("sual why", bare.current.?);
+
+    // An older integration wrote only `history 1`.
+    const old = try parseRecord(arena, "  501  ls | sual\n");
+    try testing.expectEqual(@as(?u8, null), old.status);
+    try testing.expect(old.previous == null);
+    try testing.expectEqualStrings("ls | sual", old.current.?);
+
+    // A previous command with two lines, and no status known.
+    const multi = try parseRecord(arena, "#sual - 1 1\n   10  for f in *; do\necho $f; done\n   11* sual q\n");
+    try testing.expectEqual(@as(?u8, null), multi.status);
+    try testing.expectEqualStrings("for f in *; do\necho $f; done", multi.previous.?);
+    try testing.expectEqualStrings("sual q", multi.current.?);
+
+    // The running line is missing from history: nothing can be trusted.
+    const missing = try parseRecord(arena, "#sual 0 1 1\n   10  ls\n   11  pwd\n");
+    try testing.expect(missing.current == null and missing.previous == null and missing.status == null);
+    try testing.expect((try parseRecord(arena, "")).current == null);
+}
+
+test "os-release" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("Ubuntu 24.04.1 LTS", (try parseOsRelease(arena, "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n")).?);
+    try testing.expectEqualStrings("Arch Linux", (try parseOsRelease(arena, "PRETTY_NAME='Arch Linux'\n")).?);
+    try testing.expect((try parseOsRelease(arena, "NAME=x\n")) == null);
 }

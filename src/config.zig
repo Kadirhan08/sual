@@ -35,9 +35,14 @@ pub const Config = struct {
     /// Piped input keeps this many lines from the start and this many from
     /// the end.
     pipe_lines: usize = 200,
+    /// Piped input is cut to at most this many bytes, from the middle.
+    pipe_bytes: usize = 32 * 1024,
     /// How many lines of the answer the UI shows.
     answer_lines: usize = 6,
     base_url: []const u8 = "https://api.groq.com/openai/v1",
+    /// Tell the model the working directory, the distribution, and the
+    /// previous command with its exit status.
+    context: bool = true,
 };
 
 /// Where a parse error happened. Filled in when `parse` fails.
@@ -91,6 +96,21 @@ pub fn parse(arena: Allocator, config: *Config, text: []const u8, diag: *Diagnos
                 diag.message = "`pipe_lines` must be a number greater than 0";
                 return error.InvalidConfig;
             }
+        } else if (std.mem.eql(u8, key, "pipe_bytes")) {
+            config.pipe_bytes = std.fmt.parseInt(usize, value, 10) catch 0;
+            if (config.pipe_bytes < 1024) {
+                diag.message = "`pipe_bytes` must be a number of at least 1024";
+                return error.InvalidConfig;
+            }
+        } else if (std.mem.eql(u8, key, "context")) {
+            config.context = if (std.mem.eql(u8, value, "on"))
+                true
+            else if (std.mem.eql(u8, value, "off"))
+                false
+            else {
+                diag.message = "`context` must be on or off";
+                return error.InvalidConfig;
+            };
         } else if (std.mem.eql(u8, key, "answer_lines")) {
             config.answer_lines = std.fmt.parseInt(usize, value, 10) catch 0;
             if (config.answer_lines == 0 or config.answer_lines > 100) {
@@ -98,7 +118,7 @@ pub fn parse(arena: Allocator, config: *Config, text: []const u8, diag: *Diagnos
                 return error.InvalidConfig;
             }
         } else {
-            diag.message = "unknown key (known keys: api_key, model, thinking, pipe_lines, answer_lines, base_url)";
+            diag.message = "unknown key (known keys: api_key, model, thinking, pipe_lines, pipe_bytes, answer_lines, base_url, context)";
             return error.InvalidConfig;
         }
     }
@@ -159,6 +179,8 @@ test "parse a full file" {
         \\  thinking = off
         \\pipe_lines = 50
         \\answer_lines = 4
+        \\pipe_bytes = 2048
+        \\context = off
         \\base_url = http://localhost:1234/v1/
     , &diag);
     try testing.expectEqualStrings("gsk_abc", c.api_key.?);
@@ -167,6 +189,8 @@ test "parse a full file" {
     try testing.expectEqualStrings("none", c.thinking.effort());
     try testing.expectEqual(@as(usize, 50), c.pipe_lines);
     try testing.expectEqual(@as(usize, 4), c.answer_lines);
+    try testing.expectEqual(@as(usize, 2048), c.pipe_bytes);
+    try testing.expect(!c.context);
     try testing.expectEqualStrings("http://localhost:1234/v1", c.base_url);
 }
 
@@ -182,6 +206,8 @@ test "parse errors name the line" {
     try testing.expectEqual(@as(usize, 1), diag.line);
     try testing.expectError(error.InvalidConfig, parse(arena, &c, "pipe_lines = 0\n", &diag));
     try testing.expectError(error.InvalidConfig, parse(arena, &c, "colour = blue\n", &diag));
+    try testing.expectError(error.InvalidConfig, parse(arena, &c, "pipe_bytes = 10\n", &diag));
+    try testing.expectError(error.InvalidConfig, parse(arena, &c, "context = maybe\n", &diag));
 }
 
 test "file path follows XDG_CONFIG_HOME" {

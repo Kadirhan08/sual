@@ -41,20 +41,30 @@ $ du -ah . | sort -rh | head -n 20▌
   long answers.
 * **Nothing is saved.** A conversation lives for one call. You can ask
   follow-ups inside that call. The next call starts from nothing.
+* **Secrets stay out.** Tokens, API keys and passwords in what sual sends
+  are replaced with `[REDACTED]` first. See [What is sent](#what-is-sent).
 
 Linux and bash only. The model is Qwen 3.8 27B on Groq.
 
 ## Install
 
-sual is written in Zig. It needs Zig 0.17.
+Each [release](https://github.com/Kadirhan08/sual/releases) has static
+binaries for `x86_64` and `aarch64` Linux. Unpack one and put `sual` on
+your `PATH`, for example in `~/.local/bin`.
+
+To build it yourself, you need Zig 0.17:
 
 ```bash
-zig build -Doptimize=ReleaseSafe
+zig build
 ```
 
 ```bash
 install -m 755 zig-out/bin/sual ~/.local/bin/sual
 ```
+
+The build is optimized with runtime safety checks on (`safe`) by default.
+Pass `-Doptimize=debug` for a development build, or `-Doptimize=fast` or
+`-Doptimize=small` for the other modes.
 
 Add this line to `~/.bashrc`:
 
@@ -103,8 +113,10 @@ the defaults:
 model = qwen/qwen3.8-27b
 thinking = low
 pipe_lines = 200
+pipe_bytes = 32768
 answer_lines = 6
 base_url = https://api.groq.com/openai/v1
+context = on
 ```
 
 | Key | Meaning |
@@ -113,11 +125,14 @@ base_url = https://api.groq.com/openai/v1
 | `model` | The model ID. The model is a preview on Groq, so the ID may change. |
 | `thinking` | The thinking effort: `off`, `low`, `medium`, `high`, or `default`. Thinking is never shown. |
 | `pipe_lines` | Piped input keeps this many lines from the start and this many from the end. |
-| `answer_lines` | How many lines of the answer are shown. |
+| `pipe_bytes` | Piped input is cut to at most this many bytes, at least 1024. A line too long for it is cut, not dropped. |
+| `answer_lines` | How many lines of the answer are shown before Ctrl+O. |
 | `base_url` | The OpenAI-compatible endpoint. |
+| `context` | `on` or `off`. Whether to tell the model about your session. See [What is sent](#what-is-sent). |
 
 The key is sent only to `base_url`. The file holds a secret, so keep it
-private: `chmod 600 ~/.config/sual/config`.
+private: `chmod 600 ~/.config/sual/config`. When the file holds the key and
+other users can read it, sual shows a warning in its box.
 
 ## Usage
 
@@ -155,9 +170,10 @@ The model sees what was piped in. With the hooks set up, it also sees the
 command line that did the piping.
 
 Long output is cut. sual keeps the first 200 lines and the last 200 lines,
-and puts a marker in between that says how many lines were removed. Terminal
-escape codes and other non-text bytes are removed. A single line longer than
-4096 bytes is cut too.
+and puts a marker in between that says how many lines were removed. If
+what is left is still more than 32 KiB, more lines go from the middle.
+Terminal escape codes and other non-text bytes are removed. A single line
+longer than 4096 bytes is cut too. Secrets are replaced with `[REDACTED]`.
 
 If you give no question, sual asks for one.
 
@@ -166,11 +182,54 @@ If you give no question, sual asks for one.
 | Key | Action |
 | --- | --- |
 | Enter | Ask the typed question. With nothing typed, use the selected command. |
-| Up, Down, Tab | Select a proposed command. |
+| Up, Down, Tab | Select a proposed command. With no commands, Up and Down scroll the answer. |
+| Ctrl+O | Show the whole answer, as far as the screen allows. Press it again for the short view. |
+| Page Up, Page Down | Scroll the answer. |
+| Ctrl+Y | Copy the selected command to the clipboard, or the answer when there are no commands. |
 | Esc, Ctrl+C | Quit. While an answer is arriving, stop it and get the question back. |
 | Ctrl+D | Quit, when nothing is typed. |
 | Left, Right, Home, End, Ctrl+A, Ctrl+E | Move in the question. |
 | Ctrl+W, Ctrl+U, Ctrl+K | Delete a word, to the start, to the end. |
+
+Ctrl+Y copies with the OSC 52 terminal sequence, so it works over ssh too.
+Most terminals support it. Some ask first, or need it turned on. In tmux,
+set `set -g set-clipboard on`.
+
+## What is sent
+
+sual sends your question to `base_url`, with:
+
+* **Piped output**, cut as described under [Piping](#piping), and the
+  command line that did the piping, when the hooks recorded it.
+* **Session context**, unless `context = off`: the working directory (your
+  home directory is written as `~`), the distribution name from
+  `/etc/os-release`, and the command you ran before asking, with its exit
+  status. The last two need the shell integration. The previous command is
+  sent only when it is known to be the last one that ran: a command kept
+  out of history (a leading space with `HISTCONTROL=ignorespace`, a repeat
+  with `ignoredups`) is not sent, and neither is an older one in its place.
+  The exit status is left out when other code runs before sual's hook in
+  `PROMPT_COMMAND`, because `$?` is then that code's status.
+
+Before anything is sent, the question included, sual replaces likely
+secrets with `[REDACTED]`:
+
+* tokens with a known prefix, such as `gsk_`, `ghp_`, `github_pat_`, `sk-`,
+  `sk_live_`, `AKIA`, `xoxb-`, `glpat-`, and JSON Web Tokens,
+* the value of a key whose name ends in `password`, `secret`, `token`,
+  `api_key`, `access_key`, `credentials` and the like, in `KEY=value`,
+  `key: value` and JSON forms,
+* the credentials in an `Authorization` header, whatever the scheme, and
+  the token after `Bearer` or `Basic`,
+* the password in a URL such as `https://user:pass@host`,
+* passwords on command lines: `-u user:pass`, `mysql -ppass`,
+  `sshpass -p pass`,
+* PEM private keys, both as a block of lines and stored on one line, as in
+  a service-account JSON file.
+
+The box says how many secrets were replaced in what was sent. This is a safety net, not a
+guarantee: a secret in an unusual shape can still get through, so do not
+pipe files that are mostly secrets.
 
 ## How a command reaches your prompt
 
@@ -185,6 +244,12 @@ sual saves the chosen command to a private file. The `PROMPT_COMMAND` hook
 finds it, shows it on an editable line that looks like the prompt, and runs
 it with `eval` in the shell itself when you press Enter. It also adds it to
 history.
+
+The `PS0` hook records the command line that is running and the one before
+it, the exit status of the one before it, and whether each of the two was
+saved to history. The key binding passes the previous command and its
+status to sual directly. The hook leaves `$?` as it found it for code that
+runs after it in `PROMPT_COMMAND`.
 
 The hooks keep their files in `$XDG_RUNTIME_DIR/sual-$UID`, or in
 `/tmp/sual-$UID` when `XDG_RUNTIME_DIR` is not set. The directory is
@@ -217,15 +282,18 @@ zig build test
 zig build && python3 test/e2e.py
 ```
 
-The unit tests cover the config, the trimming, the request and the stream
-parser, the text layout, and the frames the UI draws.
+The unit tests cover the config, the trimming, the redaction, the request
+and the stream parser, the text layout, and the frames the UI draws.
 
 The end-to-end tests need `pip install pyte`. They start a real interactive
 bash in a pseudo-terminal, with a terminal emulator on the other side and a
 mock server in place of Groq. They press keys, then check the screen, the
 shell history, and the requests the server received. They cover the key
 binding, the typed form, pipes, follow-ups, errors, a stopped request,
-`SIGTERM`, the bottom of the screen, small screens, and a resize.
+`SIGTERM`, the bottom of the screen, small screens, a resize, the session
+context and when it is left out, redaction of piped input and of the
+question, the byte limit, the config warning, `$?` for other prompt code,
+expanding and scrolling, and copying.
 
 The tests named `tmux_*` run the same way inside tmux. Each starts a tmux
 server of its own, sends keys to a pane with `send-keys`, and reads the pane
@@ -240,6 +308,7 @@ tmux is not installed.
 | `src/main.zig` | Arguments, config loading, piped input, and how a pick is delivered. |
 | `src/config.zig` | The config file and its defaults. |
 | `src/trim.zig` | Cleaning and cutting piped input. |
+| `src/redact.zig` | Replacing secrets with `[REDACTED]`. |
 | `src/prompt.zig` | The system prompt and the first user message. |
 | `src/chat.zig` | The request, the streamed reply, and the proposal tool. |
 | `src/session.zig` | One conversation, and the task that runs a request. |
@@ -247,3 +316,20 @@ tmux is not installed.
 | `src/text.zig` | Display width and word wrapping. |
 | `src/ui.zig` | The region below the prompt. |
 | `src/init.bash` | The output of `sual init bash`. |
+
+### Releases
+
+The version is set in `build.zig.zon` only. To release, bump `.version`
+there, commit, and push a matching tag:
+
+```bash
+git tag v0.2.0
+```
+
+```bash
+git push origin v0.2.0
+```
+
+The release workflow runs the tests, builds static binaries for `x86_64`
+and `aarch64` Linux, and publishes them on a GitHub release with their
+SHA-256 sums. It stops if the tag does not match the version.
