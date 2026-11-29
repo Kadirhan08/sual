@@ -405,3 +405,25 @@ test "incomplete input" {
     try testing.expect(parseKey("\x1b[1;") == .incomplete);
     try testing.expect(parseKey("\xc3") == .incomplete);
 }
+
+test "every control key" {
+    const cases = [_]struct { Key, []const u8 }{
+        .{ .tab, "\t" },         .{ .home, "\x01" },    .{ .left, "\x02" },
+        .{ .ctrl_d, "\x04" },    .{ .end, "\x05" },     .{ .right, "\x06" },
+        .{ .backspace, "\x08" }, .{ .ctrl_k, "\x0b" },  .{ .enter, "\n" },
+        .{ .down, "\x0e" },      .{ .up, "\x10" },      .{ .ctrl_u, "\x15" },
+        .{ .ctrl_w, "\x17" },    .{ .unknown, "\x1f" },
+    };
+    for (cases) |c| try expectKey(c[0], 1, c[1]);
+    // Alt with a letter, and Alt+Backspace.
+    try expectKey(.word_right, 2, "\x1bf");
+    try expectKey(.ctrl_w, 2, "\x1b\x7f");
+    try expectKey(.unknown, 2, "\x1bz");
+    // The SS3 forms of the arrows, Home and End.
+    try expectKey(.up, 3, "\x1bOA");
+    try expectKey(.left, 3, "\x1bOD");
+    try expectKey(.home, 3, "\x1bOH");
+    try expectKey(.end, 3, "\x1bOF");
+    try expectKey(.home, 4, "\x1b[1~");
+    try expectKey(.end, 4, "\x1b[8~");
+}

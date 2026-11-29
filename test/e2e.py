@@ -10,10 +10,16 @@ The tmux tests do the same inside tmux. Each one starts a tmux server of
 its own, sends keys to a pane, and reads the pane back. They are skipped
 when tmux is not installed.
 
-Run:  zig build && python3 test/e2e.py [test name ...]
+Run:  zig build && python3 test/e2e.py [-j N] [test name ...]
 Needs: python3, bash, and `pip install pyte`. tmux for the tmux tests.
+
+SUAL_TEST_BASH picks the bash under test, SUAL_TEST_BIN_DIR the directory
+of the sual binary, and SUAL_TEST_TIMEOUT the seconds a test may take.
 """
 
+import argparse
+import base64
+import fcntl
 import json
 import os
 import pty
@@ -24,16 +30,36 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
-import fcntl
 import termios
-
-import base64
+import time
+import traceback
+import urllib.request
 
 import pyte
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN_DIR = os.path.join(ROOT, "zig-out", "bin")
+# The bash under test. CI runs the suite once for each supported version.
+# Absolute, because each test starts bash from its own home directory.
+BASH = os.path.abspath(os.environ.get("SUAL_TEST_BASH", "/bin/bash"))
+BASH_VERSION = tuple(int(n) for n in subprocess.run(
+    [BASH, "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"'],
+    capture_output=True, text=True, check=True,
+).stdout.split())
+
+
+# The line where a command picked from a typed `sual` waits for Enter. It
+# looks like the prompt from bash 4.4 on (${PS1@P}), and is "$ " before.
+CONFIRM = "PROMPT$ " if BASH_VERSION >= (4, 4) else "$ "
+# PS0 records the running command line, for the piping command line and
+# the previous command. It came in bash 4.4.
+HAS_PS0 = BASH_VERSION >= (4, 4)
+
+
+def needs_bash(major, minor, why):
+    """Skips a test that checks a feature of a newer bash than the one under test."""
+    if BASH_VERSION < (major, minor):
+        raise Skip(f"needs bash {major}.{minor} for {why}")
+BIN_DIR = os.environ.get("SUAL_TEST_BIN_DIR", os.path.join(ROOT, "zig-out", "bin"))
 HINT = "esc: quit"
 PROMPT = "PROMPT$ "
 
@@ -93,7 +119,7 @@ class Terminal:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(home)
-            os.execve("/bin/bash", ["bash", "--noprofile", "--rcfile", rc, "-i"], env)
+            os.execve(BASH, ["bash", "--noprofile", "--rcfile", rc, "-i"], env)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.wait_for(lambda: self.line_at_cursor().startswith(PROMPT.rstrip()), "the first prompt")
 
@@ -178,12 +204,15 @@ class Terminal:
         return [e for e in entries if "history -w" not in e]
 
     def close(self):
-        try:
-            os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
-        except OSError:
-            pass
-        os.close(self.fd)
+        # Also called on a Terminal whose __init__ failed half way.
+        if hasattr(self, "pid"):
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+                os.waitpid(self.pid, 0)
+            except OSError:
+                pass
+        if hasattr(self, "fd"):
+            os.close(self.fd)
 
 
 class Tmux:
@@ -225,9 +254,9 @@ class Tmux:
 
         conf = os.path.join(home, "tmux.conf")
         with open(conf, "w") as f:
-            f.write("set -g default-shell /bin/bash\n")
+            f.write(f"set -g default-shell {BASH}\n")
             if not login:
-                f.write(f"set -g default-command 'bash --noprofile --rcfile {rc} -i'\n")
+                f.write(f"set -g default-command '{BASH} --noprofile --rcfile {rc} -i'\n")
             for line in options:
                 f.write(line + "\n")
 
@@ -327,7 +356,24 @@ class Tmux:
         return sorted(name for name in os.listdir(self.state_dir) if name.startswith("pending."))
 
     def close(self):
+        # Also called on a Tmux whose __init__ failed half way.
+        if not hasattr(self, "env"):
+            return
+        panes = subprocess.run(
+            ["tmux", "-S", self.socket, "list-panes", "-a", "-F", "#{pane_pid}"],
+            env=self.env, capture_output=True, text=True,
+        ).stdout.split()
         subprocess.run(["tmux", "-S", self.socket, "kill-server"], env=self.env, capture_output=True)
+        # The pane shells write their history as they exit. Wait, so that
+        # they do not write into a home directory that is being removed.
+        deadline = time.time() + 5
+        for pid in (int(p) for p in panes if p.isdigit()):
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.02)
 
 
 class Context:
@@ -338,17 +384,20 @@ class Context:
         self.homes = []
 
     def terminal(self, **kwargs):
-        home = tempfile.mkdtemp(prefix="sual-e2e-")
-        self.homes.append(home)
-        term = Terminal(home, self.port, **kwargs)
-        self.terminals.append(term)
-        return term
+        return self._start(Terminal, kwargs)
 
     def tmux(self, **kwargs):
+        return self._start(Tmux, kwargs)
+
+    def _start(self, cls, kwargs):
+        """Registers the object for cleanup before its __init__ runs, so
+        that a shell or tmux server started by an __init__ that then fails
+        (or times out) is still stopped."""
         home = tempfile.mkdtemp(prefix="sual-e2e-")
         self.homes.append(home)
-        term = Tmux(home, self.port, **kwargs)
+        term = cls.__new__(cls)
         self.terminals.append(term)
+        term.__init__(home, self.port, **kwargs)
         return term
 
     def requests(self):
@@ -358,12 +407,34 @@ class Context:
     def clear_requests(self):
         open(self.log_path, "w").close()
 
+    def scenario(self, name):
+        """Sets how the mock server answers from now on. See mock_server.py."""
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/control",
+            data=json.dumps({"scenario": name}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            response.read()
+
     def cleanup(self):
+        """Stops what the test started. Raises the first error, after
+        cleaning up everything else."""
+        errors = []
         for term in self.terminals:
-            term.close()
+            try:
+                term.close()
+            except Exception as error:
+                errors.append(f"closing {type(term).__name__}: {error!r}")
         for home in self.homes:
             shutil.rmtree(home, ignore_errors=True)
         self.terminals, self.homes = [], []
+        try:
+            self.scenario("normal")
+        except Exception as error:
+            errors.append(f"resetting the mock server: {error!r}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
 
 def check(condition, message):
@@ -444,7 +515,7 @@ def test_typed_form(ctx):
     term.send('sual "how do I go to tmp"\r')
     term.wait_text("enter: use command")
     term.send(ENTER)
-    expected = PROMPT + "echo picked-1 && cd /tmp"
+    expected = CONFIRM + "echo picked-1 && cd /tmp"
     term.wait_for(lambda: term.line_at_cursor() == expected, "the command on a prompt-like line")
     check_no_trace(term, [PROMPT + 'sual "how do I go to tmp"', expected])
     term.send(ENTER)
@@ -464,7 +535,7 @@ def test_typed_form_edit_and_cancel(ctx):
     term.send("sual first\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
     term.send(CTRL_C)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "a fresh prompt")
     check("picked-1\n" not in term.text(), "the command ran after Ctrl+C")
@@ -472,7 +543,7 @@ def test_typed_form_edit_and_cancel(ctx):
     term.send("sual second\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
     term.send(b"\x17\x17\x17" + b"echo edited\r")  # Ctrl+W three times, then new text
     term.wait_text("\npicked-1 echo edited\n")
     history = term.history()
@@ -491,7 +562,8 @@ def test_piped_input(ctx):
     term.wait_gone(HINT)
     check_no_trace(term, [PROMPT + 'seq 1 10000 | sual "what is this"', PROMPT.rstrip()])
     content = ctx.requests()[-1]["messages"][1]["content"]
-    check('seq 1 10000 | sual "what is this"' in content, f"command line missing:\n{content[:300]}")
+    if HAS_PS0:
+        check('seq 1 10000 | sual "what is this"' in content, f"command line missing:\n{content[:300]}")
     check("had 10000 lines. The middle 9600 lines were removed" in content, "trim summary missing")
     check("\n200\n[... 9600 lines removed here by sual ...]\n9801\n" in content, "marker missing")
     check(content.endswith("what is this"), "question missing")
@@ -506,10 +578,11 @@ def test_piped_without_question(ctx):
     term.send("fix this\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
     content = ctx.requests()[-1]["messages"][1]["content"]
     check("/nope" in content and content.endswith("fix this"), f"bad request:\n{content}")
-    check("ls /nope 2>&1 | sual" in content, "command line missing")
+    if HAS_PS0:
+        check("ls /nope 2>&1 | sual" in content, "command line missing")
 
 
 def test_follow_up(ctx):
@@ -568,6 +641,7 @@ def test_without_hooks(ctx):
 def test_stop_request(ctx):
     """Esc stops a running request and hands the question back."""
     term = ctx.terminal()
+    ctx.scenario("slow")
     term.send(CTRL_G)
     term.wait_text("enter: ask")
     term.send("a slow one\r")
@@ -637,18 +711,46 @@ def test_network_error(ctx):
 
 def test_rate_limit(ctx):
     term = ctx.terminal()
+    ctx.scenario("ratelimit")
     term.send("sual ratelimit\r")
     term.wait_text("error: rate limit reached (429): Rate limit reached")
     term.send(ESC)
     term.wait_gone(HINT)
 
 
+def descendants_named(pid, name):
+    """The processes below `pid`, at any depth, whose name is `name`. Under
+    test/coverage.py, sual runs as a child of kcov, not of the shell."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat_line = f.read()
+        except OSError:
+            continue
+        comm = stat_line[stat_line.index("(") + 1:stat_line.rindex(")")]
+        ppid = int(stat_line[stat_line.rindex(")") + 2:].split()[1])
+        children.setdefault(ppid, []).append((int(entry), comm))
+    found, todo = [], [pid]
+    while todo:
+        for child, comm in children.get(todo.pop(), []):
+            todo.append(child)
+            if comm == name:
+                found.append(child)
+    return found
+
+
 def test_killed(ctx):
     """SIGTERM while the UI is open restores the terminal."""
     term = ctx.terminal()
+    ctx.scenario("slow")
     term.send("sual a slow one\r")
     term.wait_text("This will take a while")
-    subprocess.run(["pkill", "-TERM", "-P", str(term.pid), "sual"], check=True)
+    targets = descendants_named(term.pid, "sual")
+    check(len(targets) == 1, f"expected one sual process, found {targets!r}")
+    os.kill(targets[0], signal.SIGTERM)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
     check_no_trace(term, [PROMPT + "sual a slow one", PROMPT.rstrip()])
     terminal_is_sane(term)
@@ -676,6 +778,7 @@ def test_bottom_of_screen(ctx):
 def test_long_answer_and_small_screen(ctx):
     """Only the last lines of a long answer are shown."""
     term = ctx.terminal()
+    ctx.scenario("long")
     term.send("sual a long one\r")
     term.wait_text("enter: use command")
     lines = term.used_lines()
@@ -714,23 +817,29 @@ def test_existing_prompt_command(ctx):
     """An existing PROMPT_COMMAND and PS0 keep working."""
     term = ctx.terminal(extra_rc="PROMPT_COMMAND='__count=$((__count+1))'\nPS0='[ps0]'\n")
     term.run("echo count=$__count", "count=1")
-    check("[ps0]" in term.text(), "the old PS0 is gone")
+    if HAS_PS0:
+        check("[ps0]" in term.text(), "the old PS0 is gone")
     term.send("sual hi\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
     term.send(ENTER)
     term.wait_text("picked-1")
     term.run("echo count=$__count", "count=3")
 
 
 def test_array_prompt_command(ctx):
+    """An array PROMPT_COMMAND keeps working. Before bash 5.1 only its first
+    element runs, so the hook joins that element instead of going before it."""
     term = ctx.terminal(extra_rc="PROMPT_COMMAND=('__a=1' '__b=2')\n")
-    term.run('echo "${#PROMPT_COMMAND[@]} $__a $__b"', "3 1 2")
+    if BASH_VERSION >= (5, 1):
+        term.run('echo "${#PROMPT_COMMAND[@]} $__a $__b"', "3 1 2")
+    else:
+        term.run('echo "${#PROMPT_COMMAND[@]} $__a ${__b-unset}"', "2 1 unset")
     term.send("sual hi\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
 
 
 def test_declare_is_global(ctx):
@@ -739,7 +848,7 @@ def test_declare_is_global(ctx):
     term.send("sual hi\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
     term.send(b"\x15" + b"declare sual_test_var=kept\r")
     term.run("echo var=$sual_test_var", "var=kept")
 
@@ -772,6 +881,7 @@ def system_prompt(ctx):
 
 def test_context_from_typed_form(ctx):
     """The model hears the directory and the previous command with its status."""
+    needs_bash(4, 4, "PS0, which records the previous command")
     term = ctx.terminal()
     term.run("false")
     ctx.clear_requests()
@@ -869,6 +979,7 @@ def test_config_readable_by_others(ctx):
 def test_expand_and_scroll(ctx):
     """Ctrl+O shows the whole answer. Page Up scrolls back through it."""
     term = ctx.terminal()
+    ctx.scenario("long")
     term.send("sual a long one\r")
     term.wait_text("ctrl+o: more")
     check("answer line 1\n" not in term.text() + "\n", "the start is shown already")
@@ -921,6 +1032,7 @@ def test_context_first_command(ctx):
 
 def test_context_hidden_command(ctx):
     """A command kept out of history is not paired with another's status."""
+    needs_bash(4, 4, "PS0, which records the previous command")
     term = ctx.terminal(extra_rc="HISTCONTROL=ignorespace\n")
     term.run("(exit 3)")
     term.run(" (exit 4)")
@@ -948,11 +1060,12 @@ def test_context_hidden_command(ctx):
 
 def test_context_after_picked_command(ctx):
     """A command picked from a typed sual is the last command, with its status."""
+    needs_bash(4, 4, "PS0, which records the previous command")
     term = ctx.terminal()
     term.send("sual go\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
-    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the confirm line")
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
     term.send(b"\x15" + b"(exit 9)\r")  # Ctrl+U, then a failing command
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
     ctx.clear_requests()
@@ -963,6 +1076,7 @@ def test_context_after_picked_command(ctx):
 
 def test_context_when_hook_is_not_first(ctx):
     """With other code before the hook, the status is unknown, not wrong."""
+    needs_bash(4, 4, "PS0, which records the previous command")
     term = ctx.terminal()
     term.run('PROMPT_COMMAND="history -a; $PROMPT_COMMAND"')
     term.run("false")
@@ -1016,6 +1130,327 @@ def test_private_key_on_one_line(ctx):
     check("x@y.com" in content, f"the rest was lost:\n{content}")
 
 
+# --- Without a terminal, and the command line ----------------------------------
+
+
+def sual_without_terminal(ctx, *args, stdin=b"", config=None, home=None):
+    """Runs sual with no controlling terminal, as from a script or cron. The
+    answer goes to stdout."""
+    if home is None:
+        home = tempfile.mkdtemp(prefix="sual-e2e-")
+        ctx.homes.append(home)
+        os.makedirs(os.path.join(home, ".config", "sual"))
+    if config is None:
+        config = f"api_key = good-key\nbase_url = http://127.0.0.1:{ctx.port}/v1\n"
+    if config is not False:
+        write_config(os.path.join(home, ".config", "sual", "config"), config)
+    return subprocess.run(
+        [os.path.join(BIN_DIR, "sual"), *args],
+        env={"HOME": home, "PATH": "/usr/bin:/bin"},
+        input=stdin,
+        capture_output=True,
+        start_new_session=True,  # No controlling terminal.
+        timeout=30,
+    )
+
+
+def test_no_terminal_answer(ctx):
+    """With no terminal, the answer is printed, and no proposals are asked for."""
+    ctx.clear_requests()
+    result = sual_without_terminal(ctx, "how do I list files")
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    check(result.stdout.decode().strip() == "Mock answer 1 to: how do I list files", f"stdout: {result.stdout!r}")
+    request = ctx.requests()[-1]
+    check("tools" not in request, "proposals were asked for")
+    check("cannot propose commands" in request["messages"][0]["content"], "the system prompt offers proposals")
+
+
+def test_no_terminal_piped(ctx):
+    """Piped input reaches the model with no terminal too, redacted, with a note on stderr."""
+    ctx.clear_requests()
+    result = sual_without_terminal(ctx, "why", stdin=b"GITHUB_TOKEN=s3cr3tvalue\nerror: it broke\n")
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    check(b"1 secret was replaced with [REDACTED]" in result.stderr, f"stderr: {result.stderr!r}")
+    content = ctx.requests()[-1]["messages"][1]["content"]
+    check("error: it broke" in content and "s3cr3tvalue" not in content, f"content: {content!r}")
+
+
+def test_no_terminal_without_question(ctx):
+    result = sual_without_terminal(ctx)
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"no terminal to ask on" in result.stderr, f"stderr: {result.stderr!r}")
+
+
+def test_no_terminal_errors(ctx):
+    """Errors go to stderr with exit status 1. A partial answer ends its line first."""
+    result = sual_without_terminal(ctx, "hi", config=f"api_key = bad\nbase_url = http://127.0.0.1:{ctx.port}/v1\n")
+    check(result.returncode == 1 and result.stdout == b"", f"{result.returncode} {result.stdout!r}")
+    check(b"sual: the API key was rejected (401)" in result.stderr, f"stderr: {result.stderr!r}")
+
+    ctx.scenario("stream_error")
+    result = sual_without_terminal(ctx, "hi")
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(result.stdout == b"Partial answer \n", f"stdout: {result.stdout!r}")
+    check(b"sual: model overloaded" in result.stderr, f"stderr: {result.stderr!r}")
+
+
+def test_command_line(ctx):
+    """--help, --version, `init bash`, and the errors for bad arguments."""
+    with open(os.path.join(ROOT, "build.zig.zon")) as f:
+        version = next(l.split('"')[1] for l in f if l.strip().startswith(".version"))
+    cases = [
+        (["--help"], 0, b"Usage:", b""),
+        (["-h"], 0, b"Usage:", b""),
+        (["--version"], 0, f"sual {version}\n".encode(), b""),
+        (["-V"], 0, f"sual {version}\n".encode(), b""),
+        (["init", "bash"], 0, b"# sual integration for bash", b""),
+        (["--nope"], 1, b"", b"sual: unknown option `--nope`. Try `sual --help`"),
+        (["init", "zsh"], 1, b"", b"`sual init` supports only bash"),
+        (["init"], 1, b"", b"`sual init` supports only bash"),
+    ]
+    for args, status, out, err in cases:
+        result = sual_without_terminal(ctx, *args, config=False)
+        check(result.returncode == status, f"{args}: exit status {result.returncode}")
+        check(out in result.stdout, f"{args}: stdout {result.stdout[:200]!r}")
+        check(err in result.stderr, f"{args}: stderr {result.stderr!r}")
+
+
+def test_config_errors(ctx):
+    """A bad config line is named with its line number. A config that cannot be read is reported."""
+    result = sual_without_terminal(ctx, "hi", config="model = m\nthis is not a setting\n")
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"/.config/sual/config:2: expected `key = value`" in result.stderr, f"stderr: {result.stderr!r}")
+
+    result = sual_without_terminal(ctx, "hi", config="answer_lines = 500\n")
+    check(b"`answer_lines` must be a number from 1 to 100" in result.stderr, f"stderr: {result.stderr!r}")
+
+    # The config path is a directory.
+    home = tempfile.mkdtemp(prefix="sual-e2e-")
+    ctx.homes.append(home)
+    os.makedirs(os.path.join(home, ".config", "sual", "config"))
+    result = sual_without_terminal(ctx, "hi", config=False, home=home)
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"cannot read" in result.stderr and b".config/sual/config" in result.stderr, f"stderr: {result.stderr!r}")
+
+
+def test_keys_without_proposals(ctx):
+    """Without proposals, Up and Down scroll the answer; Page Down scrolls back;
+    Ctrl+Y has nothing to copy when there is no answer; Ctrl+D quits."""
+    term = ctx.terminal(hooks=False)
+    ctx.scenario("long")
+    term.send("sual a long one\r")
+    term.wait_text("answer line 12")
+    term.wait_text("esc: quit")
+    check("❯" not in term.text(), "proposals were shown without the hooks")
+    term.send(UP + UP)
+    term.wait_text("answer line 5")
+    check("answer line 12" not in term.text(), "Up did not scroll")
+    term.send(b"\x1b[6~")  # Page Down
+    term.wait_text("answer line 12")
+    term.send(DOWN)
+    term.wait_text("answer line 12")
+
+    ctx.scenario("empty")
+    term.send("again\r")
+    term.wait_text("(no answer)")
+    term.send(b"\x19")  # Ctrl+Y
+    term.wait_text("nothing to copy")
+    term.send(b"\x04")  # Ctrl+D with nothing typed
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+    check_no_trace(term, [PROMPT + "sual a long one", PROMPT.rstrip()])
+
+
+def last_command_sent(ctx):
+    """The previous command the last request named, or None."""
+    for line in system_prompt(ctx).splitlines():
+        if line.startswith("- The command the user ran last: "):
+            return line[len("- The command the user ran last: "):]
+    return None
+
+
+def ask_with_key_binding(term, question="why"):
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send(question + "\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+
+
+def test_set_u(ctx):
+    """With `set -u` in the shell, the key binding and the typed form work."""
+    term = ctx.terminal(extra_rc="set -u\n")
+    term.run("false")
+    ctx.clear_requests()
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("why\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the command on the prompt")
+    check(last_command_sent(ctx) == "false", f"last command: {last_command_sent(ctx)!r}")
+    term.send(b"\x15")
+    term.send("sual hi\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
+    term.send(b"\x15\r")
+    check("unbound variable" not in term.text(), f"an error at the prompt:\n{term.text()}")
+
+
+def test_context_first_command_kept_out_of_history(ctx):
+    """In a new shell, a first command that history leaves out is not
+    replaced with the last line of an older session."""
+    term = ctx.terminal(extra_rc='HISTCONTROL=ignorespace\nprintf "%s\\n" "rm -rf old-thing" > "$HISTFILE"\n')
+    term.run(" (exit 7)")
+    ctx.clear_requests()
+    ask_with_key_binding(term)
+    check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")
+
+
+def test_context_history_edited_by_the_command(ctx):
+    """A command that deletes its own history line is not replaced with the
+    line before it."""
+    term = ctx.terminal()
+    term.run("echo first")
+    # Deletes its own entry, the newest. ($HISTCMD would do on bash 5.1+.)
+    term.run("false secret; history -d $(HISTTIMEFORMAT= history 1 | { read -r n _; echo ${n%[*]}; })")
+    ctx.clear_requests()
+    ask_with_key_binding(term)
+    check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")
+
+
+def test_pick_kept_out_of_history(ctx):
+    """A pick that HISTIGNORE keeps out of history does not throw off what
+    comes after it."""
+    term = ctx.terminal(extra_rc="HISTIGNORE='echo picked*'\n")
+    term.send("sual go\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
+    term.send(ENTER)
+    term.wait_text("picked-1\n")
+    # Right after it, the key binding does not name `sual go` as the last command.
+    ctx.clear_requests()
+    ask_with_key_binding(term)
+    check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")
+    if HAS_PS0:
+        # The next piping command line is still recorded.
+        ctx.clear_requests()
+        ask_and_quit(term, 'echo x | sual "what"')
+        content = ctx.requests()[-1]["messages"][1]["content"]
+        check('echo x | sual "what"' in content, f"command line missing:\n{content}")
+
+
+# --- Network failures --------------------------------------------------------
+
+
+def box_text(term):
+    """The text inside the box, rows joined with spaces, so that a wrapped
+    message can be matched whole."""
+    return " ".join(box(line).strip() for line in term.used_lines())
+
+
+def expect_failure(ctx, scenario, message):
+    """Asks with the key binding while the server misbehaves. The error is
+    shown, the question is kept for a retry, and Esc leaves no trace."""
+    term = ctx.terminal()
+    ctx.scenario(scenario)
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("hello\r")
+    term.wait_for(lambda: "error: " + message in box_text(term), f"the error {message!r}")
+    check(any(box(line) == "? hello" for line in term.lines()), f"the question was not kept:\n{term.text()}")
+    check("Partial answer" not in term.text(), "a partial answer was left on screen")
+    term.send(ESC)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+    check_no_trace(term, [PROMPT.rstrip()])
+    terminal_is_sane(term)
+    return term
+
+
+def test_server_error(ctx):
+    expect_failure(ctx, "server_error", "the server answered 500: upstream exploded")
+
+
+def test_bad_gateway(ctx):
+    """An HTML error page names the status."""
+    expect_failure(ctx, "bad_gateway", "the server answered 502: Bad Gateway")
+
+
+def test_reply_is_not_an_event_stream(ctx):
+    """A 200 that is not an event stream, such as a proxy's login page, is an error, not an empty answer."""
+    expect_failure(ctx, "not_sse", "the server sent a reply that sual does not understand")
+
+
+def test_bad_json_in_stream(ctx):
+    expect_failure(ctx, "bad_json", "the server sent a reply that sual does not understand")
+
+
+def test_error_in_stream(ctx):
+    """An error object in the middle of the stream is shown, and the partial answer goes."""
+    expect_failure(ctx, "stream_error", "model overloaded")
+
+
+def test_connection_dropped(ctx):
+    """A connection lost mid-answer is not reported as a server that cannot be reached."""
+    expect_failure(ctx, "drop", "network error: the connection was lost to 127.0.0.1")
+
+
+def test_stream_without_done(ctx):
+    """A stream that ends without [DONE] still gives a whole answer and proposals."""
+    term = ctx.terminal()
+    ctx.scenario("no_done")
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("hello\r")
+    term.wait_text("enter: use command")
+    check("Mock answer 1 to: hello" in box_text(term), f"answer:\n{term.text()}")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the command on the prompt")
+
+
+def test_split_packets(ctx):
+    """Event lines that arrive a few bytes at a time are put back together."""
+    term = ctx.terminal()
+    ctx.scenario("split")
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("hello\r")
+    term.wait_text("enter: use command", timeout=20)
+    lines = [box(line) for line in term.used_lines()]
+    check("Mock answer 1 to: hello" in lines, f"answer rows: {lines!r}")
+    check("❯ echo picked-1 && cd /tmp" in lines and "  ls -la | head -n 3" in lines, f"proposals: {lines!r}")
+
+
+def stop_while_waiting(ctx, scenario):
+    """The server never answers. Esc stops the request at once."""
+    term = ctx.terminal()
+    ctx.scenario(scenario)
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("hello\r")
+    term.wait_text("esc: stop")
+    time.sleep(0.5)
+    start = time.time()
+    term.send(ESC)
+    term.wait_text("enter: ask")
+    check(time.time() - start < 3, "stopping took too long")
+    check(any(box(line) == "? hello" for line in term.lines()), f"the question was not handed back:\n{term.text()}")
+    term.send(ESC)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+    check_no_trace(term, [PROMPT.rstrip()])
+    terminal_is_sane(term)
+
+
+def test_server_never_answers(ctx):
+    stop_while_waiting(ctx, "hang")
+
+
+def test_server_stalls_after_head(ctx):
+    stop_while_waiting(ctx, "hang_after_head")
+
+
 # --- Tests inside tmux -----------------------------------------------------
 
 FIRST_PICK = "echo picked-1 && cd /tmp"
@@ -1042,7 +1477,7 @@ def tmux_typed_pick(term, question="go to tmp"):
     term.send(f'sual "{question}"\r')
     term.wait_text("enter: use command")
     term.keys("Enter")
-    term.wait_line(PROMPT + FIRST_PICK)
+    term.wait_line(CONFIRM + FIRST_PICK)
 
 
 def test_tmux_key_binding_pick(ctx):
@@ -1073,7 +1508,7 @@ def test_tmux_typed_form(ctx):
     """In a tmux pane, a typed `sual` hands the pick to the shell, which runs it."""
     term = ctx.tmux()
     tmux_typed_pick(term)
-    check_no_trace(term, [PROMPT + 'sual "go to tmp"', PROMPT + FIRST_PICK])
+    check_no_trace(term, [PROMPT + 'sual "go to tmp"', CONFIRM + FIRST_PICK])
     term.keys("Enter")
     term.wait_text("\npicked-1\n" + PROMPT.rstrip())
     term.send("pwd\r")
@@ -1090,10 +1525,11 @@ def test_tmux_piped_input(ctx):
     term.send('echo some-output | sual "what is this"\r')
     term.wait_text("enter: use command")
     term.keys("Enter")
-    term.wait_line(PROMPT + FIRST_PICK)
+    term.wait_line(CONFIRM + FIRST_PICK)
     content = ctx.requests()[-1]["messages"][-1]["content"]
     check("some-output" in content, f"the piped output is missing: {content!r}")
-    check('echo some-output | sual "what is this"' in content, f"the command line is missing: {content!r}")
+    if HAS_PS0:
+        check('echo some-output | sual "what is this"' in content, f"the command line is missing: {content!r}")
 
 
 def test_tmux_split_pane(ctx):
@@ -1184,6 +1620,7 @@ def test_tmux_extended_keys(ctx):
     term.wait_prompt()
     term.keys("C-g")
     term.wait_text("enter: ask")
+    ctx.scenario("slow")
     term.send("slow question\r")
     term.wait_text("This will take a while")
     term.keys("C-c")  # Stops the request and hands the question back.
@@ -1195,11 +1632,52 @@ def test_tmux_extended_keys(ctx):
 
 TESTS = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
 
+# No test needs more than a minute. One that takes longer is stuck.
+TEST_TIMEOUT = int(os.environ.get("SUAL_TEST_TIMEOUT", "120"))
 
-def main():
-    if not os.path.exists(os.path.join(BIN_DIR, "sual")):
-        sys.exit("zig-out/bin/sual not found. Run `zig build` first.")
-    wanted = sys.argv[1:]
+
+class TimedOut(Exception):
+    pass
+
+
+def on_alarm(signum, frame):
+    raise TimedOut()
+
+
+def run_one(test, ctx):
+    """Runs one test. Returns its result line and whether it failed."""
+    name = test.__name__[len("test_"):]
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.alarm(TEST_TIMEOUT)
+    try:
+        test(ctx)
+        line, failed = f"ok    {name}", False
+    except Skip as skip:
+        line, failed = f"skip  {name}: {skip}", False
+    except Failure as failure:
+        line, failed = f"FAIL  {name}\n      {failure}", True
+    except TimedOut:
+        line, failed = f"FAIL  {name}\n      took longer than {TEST_TIMEOUT} seconds", True
+    except Exception:
+        # A bug in the test itself, or an error it did not expect. It fails
+        # this test only.
+        trace = traceback.format_exc().rstrip().splitlines()[-12:]
+        line, failed = f"FAIL  {name}\n      unexpected error:\n" + "\n".join("      " + l for l in trace), True
+    finally:
+        signal.alarm(0)
+    # A test that cannot be cleaned up after fails too, with its own result.
+    try:
+        ctx.cleanup()
+    except Exception as error:
+        if not failed:
+            line = f"FAIL  {name}"
+        line, failed = f"{line}\n      cleanup failed: {error}", True
+    return line, failed
+
+
+def run_tests(tests):
+    """Runs tests one after the other with a mock server of their own.
+    Prints a line for each. Returns the number that failed."""
     log_dir = tempfile.mkdtemp(prefix="sual-e2e-log-")
     log_path = os.path.join(log_dir, "requests.jsonl")
     open(log_path, "w").close()
@@ -1212,23 +1690,81 @@ def main():
     try:
         port = int(server.stdout.readline())
         ctx = Context(port, log_path)
-        for test in TESTS:
-            name = test.__name__[len("test_"):]
-            if wanted and name not in wanted:
-                continue
-            try:
-                test(ctx)
-                print(f"ok    {name}")
-            except Skip as skip:
-                print(f"skip  {name}: {skip}")
-            except Failure as failure:
-                failed += 1
-                print(f"FAIL  {name}\n      {failure}")
-            finally:
-                ctx.cleanup()
+        for test in tests:
+            line, test_failed = run_one(test, ctx)
+            failed += test_failed
+            print(line, flush=True)
     finally:
         server.kill()
+        server.wait()
         shutil.rmtree(log_dir, ignore_errors=True)
+    return failed
+
+
+def run_parallel(tests, jobs):
+    """Splits the tests over `jobs` worker processes. Each runs its share
+    with a mock server of its own. Returns the number that failed."""
+    groups = [tests[i::jobs] for i in range(jobs)]
+    workers = [
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--worker", *(t.__name__[len("test_"):] for t in group)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for group in groups if group
+    ]
+    lines = []
+    failed = 0
+    for worker in workers:
+        output, _ = worker.communicate()
+        # A worker's last line is its count of failures.
+        *body, count = output.rstrip("\n").split("\n") or ["0"]
+        try:
+            failed += int(count)
+        except ValueError:
+            body.append(count)
+            failed += 1
+            body.append(f"FAIL  a worker stopped unexpectedly (exit status {worker.returncode})")
+        lines.extend(body)
+    # The same order as a serial run: by test name.
+    blocks = []
+    for line in lines:
+        if line[:6] in ("ok    ", "skip  ", "FAIL  ") or not blocks:
+            blocks.append([line])
+        else:
+            blocks[-1].append(line)
+    for block in sorted(blocks, key=lambda b: b[0][6:]):
+        print("\n".join(block))
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description="End-to-end tests for sual.")
+    parser.add_argument("names", nargs="*", help="tests to run, without the test_ prefix; all by default")
+    parser.add_argument(
+        "-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
+        help="how many tests to run at once (default: up to 4)",
+    )
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if not os.path.exists(os.path.join(BIN_DIR, "sual")):
+        sys.exit("zig-out/bin/sual not found. Run `zig build` first.")
+    known = {t.__name__[len("test_"):]: t for t in TESTS}
+    unknown = [n for n in args.names if n not in known]
+    if unknown:
+        sys.exit(f"unknown test: {', '.join(unknown)}")
+    tests = [known[n] for n in args.names] if args.names else TESTS
+
+    if args.worker:
+        # Run by run_parallel: the results, then the count of failures.
+        print(run_tests(tests), flush=True)
+        return
+    if args.jobs > 1 and len(tests) > 1:
+        failed = run_parallel(tests, min(args.jobs, len(tests)))
+    else:
+        failed = run_tests(tests)
     print(f"\n{failed} failed" if failed else "\nall passed")
     sys.exit(1 if failed else 0)
 

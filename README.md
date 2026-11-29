@@ -73,8 +73,16 @@ eval "$(sual init bash)"
 ```
 
 The line sets up the Ctrl+G key binding and the hooks that let sual place a
-command on your prompt line. It needs bash 4.0 or newer. Recording the
-piping command line needs bash 4.4 or newer.
+command on your prompt line. It needs bash 4.0 or newer. Some parts need a
+newer bash:
+
+* bash 4.4: recording the piping command line, the previous command for a
+  typed `sual`, and a confirm line that looks like your prompt (before 4.4
+  it is `$ `). Ctrl+G sends the previous command on any version.
+* bash 5.1: `PROMPT_COMMAND` as an array. Before 5.1, bash runs only the
+  first element of an array, and sual's hook joins that element.
+
+CI runs the end-to-end tests with bash 4.3, 4.4, 5.0, 5.1, 5.2 and 5.3.
 
 Without this line, sual still works as a typed command, but it is a chat
 only: it shows no proposed commands, because it has no way to place one.
@@ -204,12 +212,16 @@ sual sends your question to `base_url`, with:
 * **Session context**, unless `context = off`: the working directory (your
   home directory is written as `~`), the distribution name from
   `/etc/os-release`, and the command you ran before asking, with its exit
-  status. The last two need the shell integration. The previous command is
-  sent only when it is known to be the last one that ran: a command kept
-  out of history (a leading space with `HISTCONTROL=ignorespace`, a repeat
-  with `ignoredups`) is not sent, and neither is an older one in its place.
-  The exit status is left out when other code runs before sual's hook in
-  `PROMPT_COMMAND`, because `$?` is then that code's status.
+  status. The last two need the shell integration, and for a typed `sual`
+  bash 4.4. The previous command is sent only when it is known to be the
+  last one that ran: one history entry came since the prompt before. A
+  command kept out of history (a leading space with
+  `HISTCONTROL=ignorespace`, a repeat with `ignoredups`, `HISTIGNORE`) is
+  not sent, and neither is an older one in its place; nor is anything after
+  `history -d`, `-c` or `-n` changed the list, nor anything in a new shell
+  before its first command. The exit status is left out when other code
+  runs before sual's hook in `PROMPT_COMMAND`, because `$?` is then that
+  code's status.
 
 Before anything is sent, the question included, sual replaces likely
 secrets with `[REDACTED]`:
@@ -245,11 +257,14 @@ finds it, shows it on an editable line that looks like the prompt, and runs
 it with `eval` in the shell itself when you press Enter. It also adds it to
 history.
 
-The `PS0` hook records the command line that is running and the one before
-it, the exit status of the one before it, and whether each of the two was
-saved to history. The key binding passes the previous command and its
-status to sual directly. The hook leaves `$?` as it found it for code that
-runs after it in `PROMPT_COMMAND`.
+At each prompt, the `PROMPT_COMMAND` hook notes the exit status of the last
+command and whether its line went into history. The `PS0` hook writes that
+to a file for a typed `sual`, with the line that is running and the one
+before it. The key binding passes the previous command and its status to
+sual directly. The hook leaves `$?` as it found it for code that runs after
+it in `PROMPT_COMMAND`. Before bash 5.1 the hook runs `history 1` once at
+each prompt to read the newest history number; from 5.1 on, `HISTCMD`
+gives it.
 
 The hooks keep their files in `$XDG_RUNTIME_DIR/sual-$UID`, or in
 `/tmp/sual-$UID` when `XDG_RUNTIME_DIR` is not set. The directory is
@@ -282,8 +297,13 @@ zig build test
 zig build && python3 test/e2e.py
 ```
 
-The unit tests cover the config, the trimming, the redaction, the request
-and the stream parser, the text layout, and the frames the UI draws.
+The unit tests cover the config and loading it, the trimming, the
+redaction, the request and the stream parser, the conversation (with a fake
+server in place of the HTTP client: follow-ups, a failed turn, a cancelled
+one), the text layout, and the frames the UI draws. Some are randomized with
+a fixed seed, so a failure always reproduces: thousands of random frames
+must fit the screen and the box, random input must keep the trimmer's counts
+and limits, and secrets planted in random text must never survive.
 
 The end-to-end tests need `pip install pyte`. They start a real interactive
 bash in a pseudo-terminal, with a terminal emulator on the other side and a
@@ -293,7 +313,10 @@ binding, the typed form, pipes, follow-ups, errors, a stopped request,
 `SIGTERM`, the bottom of the screen, small screens, a resize, the session
 context and when it is left out, redaction of piped input and of the
 question, the byte limit, the config warning, `$?` for other prompt code,
-expanding and scrolling, and copying.
+expanding and scrolling, and copying. They also cover a server that fails:
+an error status, an HTML page, a reply that is not an event stream, broken
+JSON, an error mid-stream, a connection lost mid-answer, a stream without
+`[DONE]`, events split into tiny packets, and a server that never answers.
 
 The tests named `tmux_*` run the same way inside tmux. Each starts a tmux
 server of its own, sends keys to a pane with `send-keys`, and reads the pane
@@ -302,6 +325,46 @@ split pane, a pane that inherits the settings of the shell that started
 tmux, a login-shell pane that did not load the integration, a state
 directory that was removed, and tmux's extended keys. They are skipped when
 tmux is not installed.
+
+Run some tests by name, without the `test_` prefix. By default up to four
+run at once, each worker with a mock server of its own; `-j 1` runs them one
+after the other:
+
+```bash
+python3 test/e2e.py -j 1 typed_form piped_input
+```
+
+A test that raises an unexpected error, or takes longer than two minutes,
+fails on its own, and the rest still run. These variables change what is
+tested:
+
+| Variable | Meaning |
+| --- | --- |
+| `SUAL_TEST_BASH` | The bash to test with. Tests for a feature it lacks are skipped. |
+| `SUAL_TEST_BIN_DIR` | The directory that holds the `sual` binary, instead of `zig-out/bin`. |
+| `SUAL_TEST_TIMEOUT` | Seconds before a test counts as stuck. |
+
+A test sets how the mock server answers with `ctx.scenario(name)`. The
+scenarios are listed at the top of `test/mock_server.py`.
+
+### Coverage
+
+`test/coverage.py` measures line coverage of the unit tests and the
+end-to-end tests together. It needs [kcov](https://github.com/SimonKagstrom/kcov)
+43 or newer, on `PATH` or in `KCOV`:
+
+```bash
+python3 test/coverage.py
+```
+
+It builds a debug binary with LLVM (`-Doptimize=debug -Dllvm`) into
+`zig-out/coverage/build`, runs the unit tests (`zig build test-exe`) and then
+every call of `sual` in the end-to-end tests under kcov, and prints the
+coverage of each source file. Test code is not counted. Zig compiles only the
+code something uses, so code that nothing calls has no lines to count. The
+HTML report is `zig-out/coverage/merged/index.html`. CI runs it in the
+`coverage` job, which puts the table on the job's summary page and the
+report in an artifact.
 
 | File | Contents |
 | --- | --- |

@@ -515,3 +515,68 @@ test "secrets in lines that are cut are not counted" {
     try testing.expectEqualStrings("a\n[... 10 lines removed here by sual ...]\nz\n", r.text);
     try testing.expectEqual(@as(usize, 0), r.redacted);
 }
+
+test "random inputs keep the counts and the limits" {
+    var prng: std.Random.DefaultPrng = .init(0x7121);
+    const r = prng.random();
+    const pieces = [_][]const u8{
+        "x",                           "word ",                     "\t",           "\r", "\x1b[1m", "\xff", "\u{4f60}", "TOKEN=abcdef ", "gsk_abcdefghij0123456789klmnop ",
+        "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "MIIEvQIBADAN",
+    };
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(testing.allocator);
+
+    for (0..400) |_| {
+        input.clearRetainingCapacity();
+        const line_count = r.uintLessThan(usize, 300);
+        for (0..line_count) |_| {
+            // Now and then a line much longer than max_line_bytes.
+            const n = if (r.uintLessThan(u8, 20) == 0) r.uintLessThan(usize, 2000) else r.uintLessThan(usize, 12);
+            for (0..n) |_| try input.appendSlice(testing.allocator, pieces[r.uintLessThan(usize, pieces.len)]);
+            try input.append(testing.allocator, '\n');
+        }
+        // Sometimes a last line without a newline.
+        const partial = r.boolean();
+        if (partial) try input.appendSlice(testing.allocator, "tail");
+        const keep = r.intRangeAtMost(usize, 1, 60);
+        const max_bytes = r.intRangeAtMost(usize, 1024, 40_000);
+        const chunk = r.intRangeAtMost(usize, 1, 5000);
+
+        const result = try trimAllBytes(keep, max_bytes, input.items, chunk);
+        defer testing.allocator.free(result.text);
+        const total = line_count + @intFromBool(partial);
+        try testing.expectEqual(total, result.total_lines);
+        const markers = std.mem.count(u8, result.text, "lines removed here by sual ...]\n");
+        try testing.expect(markers <= 1);
+        try testing.expectEqual(result.removed_lines > 0, markers == 1);
+        // Every output line is a kept input line, or the marker.
+        const output_lines = std.mem.count(u8, result.text, "\n");
+        try testing.expectEqual(total, output_lines - markers + result.removed_lines);
+        try testing.expect(result.text.len <= max_bytes + 64);
+        try testing.expect(std.unicode.utf8ValidateSlice(result.text));
+        if (std.mem.indexOf(u8, result.text, "gsk_abcdefghij0123456789klmnop")) |at| {
+            const from = std.mem.lastIndexOfScalar(u8, result.text[0..at], '\n') orelse 0;
+            std.debug.print("\nsurvived: {s}\n", .{result.text[from..@min(result.text.len, at + 60)]});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a string sequence that ends with ESC backslash" {
+    const line = try cleanLine(testing.allocator, "a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b", 0);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("alinkb", line);
+}
+
+fn trimWithFailures(gpa: Allocator) !void {
+    var t: Trimmer = try .init(gpa, 2, 1024);
+    defer t.deinit();
+    try t.feed("TOKEN=abcdefgh\n-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n");
+    for (0..6) |_| try t.feed("a line of output\n");
+    const r = try t.finish();
+    gpa.free(r.text);
+}
+
+test "no leaks when an allocation fails while trimming" {
+    try testing.checkAllAllocationFailures(testing.allocator, trimWithFailures, .{});
+}

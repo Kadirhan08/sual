@@ -230,6 +230,20 @@ pub const Frame = struct {
     }
 };
 
+/// How many screen rows the cursor is below the top of the region, now that
+/// the terminal is `cols` wide. `widths` are the drawn rows, for a terminal
+/// that was `drawn_cols` wide.
+fn rowsAbove(widths: []const usize, cursor_row: usize, cursor_col: usize, drawn_cols: usize, cols: usize) usize {
+    if (cols >= drawn_cols or cols == 0) return cursor_row;
+    // The terminal got narrower. Most terminals rewrap the rows, so count
+    // how many screen rows each drawn row takes now.
+    var n: usize = 0;
+    for (widths[0..cursor_row]) |w| {
+        n += @max(1, (w + cols - 1) / cols);
+    }
+    return n + cursor_col / cols;
+}
+
 /// The notices to show: `fixed`, then how many secrets were redacted.
 pub fn noticeList(gpa: Allocator, fixed: []const []const u8, redacted: usize) Allocator.Error![]const []const u8 {
     if (redacted == 0) return fixed;
@@ -422,7 +436,10 @@ pub const View = struct {
 
         const first_proposal = if (v.selected >= proposal_rows) v.selected + 1 - proposal_rows else 0;
         for (first_proposal..first_proposal + proposal_rows) |i| {
-            const command = v.proposals.items[i];
+            // Proposals are cleaned when they are parsed. Clean them again
+            // here, as the answer is: what reaches the terminal is the
+            // frame's to guard.
+            const command = try text.sanitize(gpa, v.proposals.items[i], false);
             const fits = text.width(command) <= inner - 2;
             const shown = if (fits) command else text.fit(command, inner - 5);
             const tail: []const u8 = if (fits) "" else "...";
@@ -721,14 +738,7 @@ pub const Ui = struct {
 
     /// How many screen rows the cursor is below the top of the region.
     fn rowsAboveCursor(ui: *const Ui, cols: usize) usize {
-        if (cols >= ui.drawn_cols or cols == 0) return ui.cursor_row;
-        // The terminal got narrower. Most terminals rewrap the rows, so
-        // count how many screen rows each drawn row takes now.
-        var n: usize = 0;
-        for (ui.drawn_widths.items[0..ui.cursor_row]) |w| {
-            n += @max(1, (w + cols - 1) / cols);
-        }
-        return n + ui.cursor_col / cols;
+        return rowsAbove(ui.drawn_widths.items, ui.cursor_row, ui.cursor_col, ui.drawn_cols, cols);
     }
 
     fn moveToTop(ui: *const Ui, out: *std.ArrayList(u8), gpa: Allocator, cols: usize) Allocator.Error!void {
@@ -1061,4 +1071,102 @@ test "the redaction notice" {
     const two = try noticeList(gpa, &fixed, 1);
     try testing.expectEqualStrings("1 secret was replaced with [REDACTED] before sending", two[1]);
     try testing.expectEqualStrings("3 secrets were replaced with [REDACTED] before sending", try redactedNotice(gpa, 3));
+}
+
+/// A random string from pieces that are hard to lay out: wide characters,
+/// combining marks, escape sequences, tabs, line breaks, invalid UTF-8.
+fn randomText(gpa: Allocator, r: std.Random, max_pieces: usize) Allocator.Error![]const u8 {
+    const pieces = [_][]const u8{
+        "a",      "word",      " ",    "  ",       "-", "\u{4f60}",                          "e\u{301}", "\x1b[31m", "\x1b]0;x\x07", "\t", "\n",
+        "\u{9b}", "\u{1f642}", "\xff", "\xe2\x82", "|", "verylongwordwithoutanyspacesatall",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    for (0..r.uintLessThan(usize, max_pieces + 1)) |_| {
+        try out.appendSlice(gpa, pieces[r.uintLessThan(usize, pieces.len)]);
+    }
+    return out.items;
+}
+
+test "random frames never leave the screen or the box" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5ea1);
+    const r = prng.random();
+
+    for (0..3000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const gpa = arena_state.allocator();
+        const color = r.boolean();
+        var v: View = .{
+            .state = switch (r.uintLessThan(u8, 3)) {
+                0 => .asking,
+                1 => .waiting,
+                else => .answered,
+            },
+            .question = try randomText(gpa, r, 12),
+            .answer_lines = r.intRangeAtMost(usize, 1, 10),
+            .look = .{ .color = color, .unicode = r.boolean() },
+            .expanded = r.boolean(),
+            .scroll = r.uintLessThan(usize, 60),
+            .tick = r.uintLessThan(usize, 100),
+        };
+        try v.answer.appendSlice(gpa, try randomText(gpa, r, 80));
+        for (0..r.uintLessThan(usize, 10)) |_| try v.proposals.append(gpa, try randomText(gpa, r, 10));
+        if (v.proposals.items.len > 0) v.selected = r.uintLessThan(usize, v.proposals.items.len);
+        if (r.uintLessThan(u8, 5) == 0) v.failure = try randomText(gpa, r, 20);
+        if (r.uintLessThan(u8, 4) == 0) v.status = "copied the command";
+        var notices: std.ArrayList([]const u8) = .empty;
+        for (0..r.uintLessThan(usize, 3)) |_| try notices.append(gpa, try text.sanitize(gpa, try randomText(gpa, r, 15), false));
+        v.notices = notices.items;
+        try v.editor.set(gpa, try text.sanitize(gpa, try randomText(gpa, r, 15), false));
+        for (0..r.uintLessThan(usize, 20)) |_| _ = try v.editor.handle(gpa, .left);
+
+        const cols = r.intRangeAtMost(usize, 1, 120);
+        const rows = r.intRangeAtMost(usize, 1, 40);
+        const f = try v.frame(gpa, cols, rows);
+        const width = @max(cols, 12) - 1;
+        try testing.expect(f.rows() >= 2);
+        try testing.expect(f.rows() <= @max(rows, 4) - 1);
+        for (f.widths.items) |w| try testing.expectEqual(width, w);
+        try testing.expect(f.cursor_row < f.rows());
+        if (f.cursor_visible) try testing.expect(f.cursor_col < width);
+        // Model text never reaches the terminal as control bytes. Without
+        // colors, the frame holds no escape byte at all.
+        for (f.bytes.items) |c| {
+            if (c == 0x1b) try testing.expect(color);
+            if (c < 0x20 and c != 0x1b) try testing.expect(c == '\r' or c == '\n');
+        }
+        try testing.expect(std.unicode.utf8ValidateSlice(f.bytes.items));
+    }
+}
+
+test "rows above the cursor after a resize" {
+    const widths = [_]usize{ 79, 79, 79, 79 };
+    // As wide or wider: the rows are where they were drawn.
+    try testing.expectEqual(@as(usize, 3), rowsAbove(&widths, 3, 10, 80, 80));
+    try testing.expectEqual(@as(usize, 3), rowsAbove(&widths, 3, 10, 80, 120));
+    // Half as wide: each 79-column row now takes two screen rows.
+    try testing.expectEqual(@as(usize, 6), rowsAbove(&widths, 3, 10, 80, 40));
+    try testing.expectEqual(@as(usize, 7), rowsAbove(&widths, 3, 50, 80, 40));
+    // Empty rows still take one.
+    try testing.expectEqual(@as(usize, 2), rowsAbove(&.{ 0, 0 }, 2, 0, 80, 40));
+}
+
+test "editor word movement" {
+    const gpa = testing.allocator;
+    var e: Editor = .{};
+    defer e.buf.deinit(gpa);
+    try e.set(gpa, "one  two three");
+    _ = try e.handle(gpa, .word_left);
+    try testing.expectEqual(@as(usize, 9), e.cursor);
+    _ = try e.handle(gpa, .word_left);
+    try testing.expectEqual(@as(usize, 5), e.cursor);
+    _ = try e.handle(gpa, .word_right);
+    try testing.expectEqual(@as(usize, 8), e.cursor);
+    _ = try e.handle(gpa, .home);
+    _ = try e.handle(gpa, .word_right);
+    try testing.expectEqual(@as(usize, 3), e.cursor);
+    _ = try e.handle(gpa, .end);
+    _ = try e.handle(gpa, .word_right);
+    try testing.expectEqual(e.buf.items.len, e.cursor);
 }

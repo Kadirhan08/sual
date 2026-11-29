@@ -267,27 +267,32 @@ const Prefix = struct {
     min_body: usize,
     /// The body may hold dots, as a JSON Web Token does.
     dots: bool = false,
+    /// The prefix must start a word. Most prefixes can end an ordinary
+    /// word ("risk-", "task_", "network_", "highs_"). A few distinctive
+    /// ones like `ghp_` cannot, and match even when glued to the text
+    /// before them, if the body has a digit, as real tokens do.
+    boundary: bool = true,
 };
 
 const prefixes = [_]Prefix{
-    .{ .text = "gsk_", .min_body = 20 }, // Groq
+    .{ .text = "gsk_", .min_body = 20, .boundary = false }, // Groq
     .{ .text = "sk-", .min_body = 20 }, // OpenAI, Anthropic (sk-ant-...)
     .{ .text = "sk_live_", .min_body = 16 }, // Stripe
     .{ .text = "sk_test_", .min_body = 16 },
     .{ .text = "rk_live_", .min_body = 16 },
     .{ .text = "rk_test_", .min_body = 16 },
     .{ .text = "whsec_", .min_body = 20 },
-    .{ .text = "ghp_", .min_body = 20 }, // GitHub
-    .{ .text = "gho_", .min_body = 20 },
-    .{ .text = "ghu_", .min_body = 20 },
+    .{ .text = "ghp_", .min_body = 20, .boundary = false }, // GitHub
+    .{ .text = "gho_", .min_body = 20, .boundary = false },
+    .{ .text = "ghu_", .min_body = 20, .boundary = false },
     .{ .text = "ghs_", .min_body = 20 },
-    .{ .text = "ghr_", .min_body = 20 },
-    .{ .text = "github_pat_", .min_body = 20 },
-    .{ .text = "glpat-", .min_body = 16 }, // GitLab
-    .{ .text = "xoxb-", .min_body = 10 }, // Slack
-    .{ .text = "xoxp-", .min_body = 10 },
-    .{ .text = "xoxa-", .min_body = 10 },
-    .{ .text = "xoxs-", .min_body = 10 },
+    .{ .text = "ghr_", .min_body = 20, .boundary = false },
+    .{ .text = "github_pat_", .min_body = 20, .boundary = false },
+    .{ .text = "glpat-", .min_body = 16, .boundary = false }, // GitLab
+    .{ .text = "xoxb-", .min_body = 10, .boundary = false }, // Slack
+    .{ .text = "xoxp-", .min_body = 10, .boundary = false },
+    .{ .text = "xoxa-", .min_body = 10, .boundary = false },
+    .{ .text = "xoxs-", .min_body = 10, .boundary = false },
     .{ .text = "AKIA", .min_body = 16 }, // AWS access key IDs
     .{ .text = "ASIA", .min_body = 16 },
     .{ .text = "AIza", .min_body = 30 }, // Google API keys
@@ -306,13 +311,16 @@ fn prefixedTokens(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error!
     errdefer r.out.deinit(gpa);
     var i: usize = 0;
     outer: while (i < s.len) {
-        if (i == 0 or !isTokenChar(s[i - 1])) {
+        const at_boundary = i == 0 or !isTokenChar(s[i - 1]);
+        {
             for (prefixes) |p| {
+                if (p.boundary and !at_boundary) continue;
                 if (!std.mem.startsWith(u8, s[i..], p.text)) continue;
                 const body_start = i + p.text.len;
                 const end = if (p.dots) runEnd(s, body_start, isTokenOrDot) else runEnd(s, body_start, isTokenChar);
                 if (end - body_start < p.min_body) continue;
                 if (p.dots and std.mem.count(u8, s[body_start..end], ".") < 2) continue;
+                if (!at_boundary and std.mem.indexOfAny(u8, s[body_start..end], "0123456789") == null) continue;
                 try r.replace(i, end);
                 i = end;
                 continue :outer;
@@ -627,6 +635,27 @@ test "passwords on command lines" {
     try expectRedacted("sudo -u postgres psql", 0, "sudo -u postgres psql");
 }
 
+test "distinctive prefixes need no word boundary" {
+    try expectRedacted("key:x[REDACTED]", 1, "key:xgsk_abcdefghijklmnopqrstuvwxyz0123");
+    // Glued, but no digit: a word, not a token.
+    try expectRedacted("xgsk_abcdefghijklmnopqrstuvwxyz", 0, "xgsk_abcdefghijklmnopqrstuvwxyz");
+    try expectRedacted("risk-assessment-framework-version-two", 0, "risk-assessment-framework-version-two");
+    try expectRedacted("FASIA0123456789ABCDEF", 0, "FASIA0123456789ABCDEF");
+}
+
+test "snake_case words are not tokens" {
+    const words = [_][]const u8{
+        "tests/network_test_connection_timeout_handling.py",
+        "test_create_task_test_environment_with_defaults",
+        "benchmark_test_results_for_the_new_parser_v2",
+        "framework_test_suite_configuration_loader_01",
+        "disk_test_partition_layout_verification_2024",
+        "daily_highs_and_lows_by_region_2024",
+        "my-company-pypi-mirror-for-internal-packages-01",
+    };
+    for (words) |w| try expectRedacted(w, 0, w);
+}
+
 test "Stripe keys" {
     try expectRedacted("[REDACTED]", 1, "sk_live_4eC39HqLyjWDarjtT1zdp7dc");
     try expectRedacted("key=[REDACTED]", 1, "key=rk_test_4eC39HqLyjWDarjtT1zdp7dc");
@@ -639,4 +668,66 @@ test "values that are not secrets, and values with spaces" {
     try expectRedacted("token: [REDACTED], expires: 5", 1, "token: abc123, expires: 5");
     try expectRedacted("{\"password\":\"[REDACTED]\"}", 1, "{\"password\":\"a\\\"b secret\"}");
     try expectRedacted("max_token: 100", 0, "max_token: 100");
+}
+
+test "random lines never crash, and planted secrets never survive" {
+    var prng: std.Random.DefaultPrng = .init(0x5ec2e7);
+    const r = prng.random();
+    const fragments = [_][]const u8{
+        "word",          "=",           ":",        "\"",  "'", " ", "-u", "-p", "--user", "mysql",                       "sshpass",                   "Bearer", "Basic",
+        "Authorization", "token",       "password", "://", "@", "$", "[",  "]",  "\\",     "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", marker,   "\u{4f60}",
+        "x.y",           "--password=",
+    };
+    const shapes = [_]struct { prefix: []const u8, body: usize, upper: bool = false, glued: bool = false }{
+        .{ .prefix = "gsk_", .body = 32, .glued = true },
+        .{ .prefix = "ghp_", .body = 36, .glued = true },
+        .{ .prefix = "github_pat_", .body = 40, .glued = true },
+        .{ .prefix = "sk-proj-", .body = 40 },
+        .{ .prefix = "sk_live_", .body = 24 },
+        .{ .prefix = "xoxb-", .body = 30, .glued = true },
+        .{ .prefix = "glpat-", .body = 20, .glued = true },
+        .{ .prefix = "AKIA", .body = 16, .upper = true },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    for (0..5000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const gpa = arena_state.allocator();
+        var input: std.ArrayList(u8) = .empty;
+        for (0..r.uintLessThan(usize, 12)) |_| try input.appendSlice(gpa, fragments[r.uintLessThan(usize, fragments.len)]);
+
+        // A secret of a known shape, as a word of its own.
+        const shape = shapes[r.uintLessThan(usize, shapes.len)];
+        const body = try gpa.alloc(u8, shape.body);
+        const alphabet = if (shape.upper) "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" else "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123456789";
+        for (body) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        body[r.uintLessThan(usize, body.len)] = '7'; // Real tokens have a digit.
+        // A distinctive prefix is found even when glued to the text before.
+        try input.appendSlice(gpa, if (shape.glued and r.boolean()) "x" else " ");
+        try input.appendSlice(gpa, shape.prefix);
+        try input.appendSlice(gpa, body);
+        try input.appendSlice(gpa, " ");
+        for (0..r.uintLessThan(usize, 12)) |_| try input.appendSlice(gpa, fragments[r.uintLessThan(usize, fragments.len)]);
+
+        const out = try line(gpa, input.items);
+        if (std.mem.indexOf(u8, out.text, body) != null) {
+            std.debug.print("\nsecret survived in: {s}\nout: {s}\n", .{ input.items, out.text });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expect(out.count >= 1);
+
+        // Text of any number of lines, PEM blocks included.
+        var count: usize = 0;
+        _ = try text(gpa, try std.mem.replaceOwned(u8, gpa, input.items, ":", "\n"), &count);
+    }
+}
+
+fn redactWithFailures(gpa: Allocator) !void {
+    const r = try line(gpa, "curl -u me:pw -H 'Authorization: Bearer abcdefgh12345678' https://u:p@h/?token=xyz gsk_abcdefghijklmnopqrstuvwxyz");
+    gpa.free(r.text);
+}
+
+test "no leaks when an allocation fails while redacting" {
+    try testing.checkAllAllocationFailures(testing.allocator, redactWithFailures, .{});
 }
