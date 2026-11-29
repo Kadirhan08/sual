@@ -112,3 +112,66 @@ jobs:
           export SUAL_TEST_BASH="$HOME/bash-$VERSION/bin/bash"
           "$SUAL_TEST_BASH" --version | head -n 1
           python test/e2e.py
+
+  # Line coverage of the unit and end-to-end tests together. The numbers go
+  # on the job's summary page, and the HTML report into an artifact.
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig and pyte
+        run: pip install ziglang==0.17.1 pyte==0.8.2
+
+      # tmux for the tmux tests. The rest builds kcov, as Debian does: from
+      # Debian's source with its patches, the report's JavaScript coming
+      # from system packages.
+      - name: Install tmux and kcov's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux cmake pkgconf binutils-dev \
+            libiberty-dev libdw-dev libelf-dev libcurl4-openssl-dev zlib1g-dev libssl-dev \
+            libjs-handlebars libjs-jquery libjs-jquery-tablesorter
+
+      - uses: actions/cache@v4
+        id: kcov-cache
+        with:
+          path: ~/kcov
+          key: kcov-43+dfsg-3-${{ runner.os }}
+
+      - name: Build kcov
+        if: steps.kcov-cache.outputs.cache-hit != 'true'
+        run: |
+          base=https://deb.debian.org/debian/pool/main/k/kcov
+          curl -sSfLO "$base/kcov_43+dfsg.orig.tar.xz"
+          curl -sSfLO "$base/kcov_43+dfsg-3.debian.tar.xz"
+          sha256sum -c - <<'SUMS'
+          c7e286889aca90473ee0954e77713a4742cbea38b147a548db289e68a38244c2  kcov_43+dfsg.orig.tar.xz
+          dd4706edc749985a4322815d386959cd3e62135bfe44711c7df14cc7390a604f  kcov_43+dfsg-3.debian.tar.xz
+          SUMS
+          tar xJf kcov_43+dfsg.orig.tar.xz
+          tar xJf kcov_43+dfsg-3.debian.tar.xz -C kcov-43
+          cd kcov-43
+          for patch in $(grep -v '^#' debian/patches/series); do patch -p1 < "debian/patches/$patch"; done
+          cmake -B build -DCMAKE_INSTALL_PREFIX="$HOME/kcov" > /dev/null
+          make -C build -j"$(nproc)" > /dev/null
+          make -C build install > /dev/null
+
+      - name: Coverage
+        run: |
+          export KCOV="$HOME/kcov/bin/kcov" ZIG="python -m ziglang"
+          python test/coverage.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: zig-out/coverage/merged/
+          if-no-files-found: ignore

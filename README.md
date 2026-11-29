@@ -338,6 +338,25 @@ tested:
 A test sets how the mock server answers with `ctx.scenario(name)`. The
 scenarios are listed at the top of `test/mock_server.py`.
 
+### Coverage
+
+`test/coverage.py` measures line coverage of the unit tests and the
+end-to-end tests together. It needs [kcov](https://github.com/SimonKagstrom/kcov)
+43 or newer, on `PATH` or in `KCOV`:
+
+```bash
+python3 test/coverage.py
+```
+
+It builds a debug binary with LLVM (`-Doptimize=debug -Dllvm`) into
+`zig-out/coverage/build`, runs the unit tests (`zig build test-exe`) and then
+every call of `sual` in the end-to-end tests under kcov, and prints the
+coverage of each source file. Test code is not counted. Zig compiles only the
+code something uses, so code that nothing calls has no lines to count. The
+HTML report is `zig-out/coverage/merged/index.html`. CI runs it in the
+`coverage` job, which puts the table on the job's summary page and the
+report in an artifact.
+
 | File | Contents |
 | --- | --- |
 | `src/main.zig` | Arguments, config loading, piped input, and how a pick is delivered. |

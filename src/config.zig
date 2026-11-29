@@ -238,3 +238,27 @@ test "environment wins over the file" {
     applyEnv(&c, &env);
     try testing.expectEqualStrings("from_env", c.api_key.?);
 }
+
+test "empty and out-of-range values are errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_][2][]const u8{
+        .{ "model =\n", "`model` must not be empty" },
+        .{ "base_url = \"\"\n", "`base_url` must not be empty" },
+        .{ "answer_lines = 0\n", "`answer_lines` must be a number from 1 to 100" },
+        .{ "answer_lines = 101\n", "`answer_lines` must be a number from 1 to 100" },
+        .{ "answer_lines = many\n", "`answer_lines` must be a number from 1 to 100" },
+    };
+    for (cases) |c| {
+        var config: Config = .{};
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.InvalidConfig, parse(arena, &config, c[0], &diag));
+        try testing.expectEqualStrings(c[1], diag.message);
+    }
+    // An empty api_key means none.
+    var config: Config = .{ .api_key = "old" };
+    var diag: Diagnostic = .{};
+    try parse(arena, &config, "api_key =\n", &diag);
+    try testing.expect(config.api_key == null);
+}

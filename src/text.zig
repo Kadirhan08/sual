@@ -184,3 +184,14 @@ test "wrap breaks exactly at a space" {
     try testing.expectEqualStrings("abcde", lines[0]);
     try testing.expectEqualStrings("fghij", lines[1]);
 }
+
+fn layoutWithFailures(gpa: Allocator) !void {
+    const clean = try sanitize(gpa, "some \x1b[1mtext\t that wraps\nacross lines", true);
+    defer gpa.free(clean);
+    const lines = try wrap(gpa, clean, 6);
+    gpa.free(lines);
+}
+
+test "no leaks when an allocation fails during layout" {
+    try testing.checkAllAllocationFailures(testing.allocator, layoutWithFailures, .{});
+}

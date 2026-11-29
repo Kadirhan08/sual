@@ -704,3 +704,12 @@ test "random lines never crash, and planted secrets never survive" {
         _ = try text(gpa, try std.mem.replaceOwned(u8, gpa, input.items, ":", "\n"), &count);
     }
 }
+
+fn redactWithFailures(gpa: Allocator) !void {
+    const r = try line(gpa, "curl -u me:pw -H 'Authorization: Bearer abcdefgh12345678' https://u:p@h/?token=xyz gsk_abcdefghijklmnopqrstuvwxyz");
+    gpa.free(r.text);
+}
+
+test "no leaks when an allocation fails while redacting" {
+    try testing.checkAllAllocationFailures(testing.allocator, redactWithFailures, .{});
+}

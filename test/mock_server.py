@@ -21,6 +21,7 @@ each test. The scenarios:
   stream_error      some text, then an error object in the stream
   drop              some text, then the connection closes mid-stream
   no_done           the normal reply, without the final [DONE]
+  empty             a stream with no text and no proposals
   split             the normal reply, sent a few bytes at a time
   hang              the request is read, and nothing is ever sent
   hang_after_head   the response head is sent, and then nothing
@@ -37,7 +38,7 @@ GOOD_KEY = "good-key"
 LOG_PATH = None
 SCENARIOS = {
     "normal", "long", "slow", "ratelimit", "server_error", "bad_gateway", "not_sse",
-    "bad_json", "stream_error", "drop", "no_done", "split", "hang", "hang_after_head",
+    "bad_json", "stream_error", "drop", "no_done", "split", "hang", "hang_after_head", "empty",
 }
 
 state_lock = threading.Lock()
@@ -147,6 +148,11 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(120)
                 return
             send(chunk({"role": "assistant", "content": ""}))
+            if current == "empty":
+                send("data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
             if current == "bad_json":
                 send("data: {this is not json\n\n")
                 return

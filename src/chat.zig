@@ -760,3 +760,42 @@ test "only data lines count as an event stream" {
     try p.feedLine(arena, "data: {\"choices\":[]}");
     try testing.expect(p.saw_data);
 }
+
+test "an invalid URL is reported before anything is sent" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client: Client = try .init(arena, testing.allocator, testing.io, "not a url", "key");
+    defer client.deinit();
+    var ts: TestSink = .{ .gpa = arena };
+    var p: StreamParser = .{ .arena = arena, .sink = ts.sink() };
+    var failure: []const u8 = "";
+    try testing.expectError(error.InvalidUrl, client.stream("{}", &p, &failure));
+    try testing.expectEqualStrings("the URL not a url/chat/completions is not valid; check `base_url` in the config", failure);
+}
+
+fn writeAndParse(gpa: Allocator) !void {
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    // The allocating writer reports a failed allocation as WriteFailed. The
+    // session maps it back, as here.
+    writeRequest(&out.writer, .{ .model = "m", .effort = "low", .with_tool = true }, &.{
+        .{ .role = .user, .content = "q" },
+    }) catch return error.OutOfMemory;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    // The sink is the caller's, not under test: it gets memory that never fails.
+    var sink_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer sink_arena.deinit();
+    var ts: TestSink = .{ .gpa = sink_arena.allocator() };
+    var p: StreamParser = .{ .arena = arena_state.allocator(), .sink = ts.sink() };
+    try p.feedLine(arena_state.allocator(),
+        \\data: {"choices":[{"delta":{"content":"a","tool_calls":[{"index":0,"id":"c","function":{"name":"propose_command","arguments":"{\"command\":\"ls\"}"}}]}}]}
+    );
+    try p.finish();
+    _ = try p.toolCalls();
+}
+
+test "no leaks when an allocation fails" {
+    try testing.checkAllAllocationFailures(testing.allocator, writeAndParse, .{});
+}

@@ -687,13 +687,39 @@ def test_rate_limit(ctx):
     term.wait_gone(HINT)
 
 
+def descendants_named(pid, name):
+    """The processes below `pid`, at any depth, whose name is `name`. Under
+    test/coverage.py, sual runs as a child of kcov, not of the shell."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat_line = f.read()
+        except OSError:
+            continue
+        comm = stat_line[stat_line.index("(") + 1:stat_line.rindex(")")]
+        ppid = int(stat_line[stat_line.rindex(")") + 2:].split()[1])
+        children.setdefault(ppid, []).append((int(entry), comm))
+    found, todo = [], [pid]
+    while todo:
+        for child, comm in children.get(todo.pop(), []):
+            todo.append(child)
+            if comm == name:
+                found.append(child)
+    return found
+
+
 def test_killed(ctx):
     """SIGTERM while the UI is open restores the terminal."""
     term = ctx.terminal()
     ctx.scenario("slow")
     term.send("sual a slow one\r")
     term.wait_text("This will take a while")
-    subprocess.run(["pkill", "-TERM", "-P", str(term.pid), "sual"], check=True)
+    targets = descendants_named(term.pid, "sual")
+    check(len(targets) == 1, f"expected one sual process, found {targets!r}")
+    os.kill(targets[0], signal.SIGTERM)
     term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
     check_no_trace(term, [PROMPT + "sual a slow one", PROMPT.rstrip()])
     terminal_is_sane(term)
@@ -1068,6 +1094,136 @@ def test_private_key_on_one_line(ctx):
     content = ctx.requests()[-1]["messages"][1]["content"]
     check("MIIEvQIBADANsecretbody" not in content, f"the key was sent:\n{content}")
     check("x@y.com" in content, f"the rest was lost:\n{content}")
+
+
+# --- Without a terminal, and the command line ----------------------------------
+
+
+def sual_without_terminal(ctx, *args, stdin=b"", config=None, home=None):
+    """Runs sual with no controlling terminal, as from a script or cron. The
+    answer goes to stdout."""
+    if home is None:
+        home = tempfile.mkdtemp(prefix="sual-e2e-")
+        ctx.homes.append(home)
+        os.makedirs(os.path.join(home, ".config", "sual"))
+    if config is None:
+        config = f"api_key = good-key\nbase_url = http://127.0.0.1:{ctx.port}/v1\n"
+    if config is not False:
+        write_config(os.path.join(home, ".config", "sual", "config"), config)
+    return subprocess.run(
+        [os.path.join(BIN_DIR, "sual"), *args],
+        env={"HOME": home, "PATH": "/usr/bin:/bin"},
+        input=stdin,
+        capture_output=True,
+        start_new_session=True,  # No controlling terminal.
+        timeout=30,
+    )
+
+
+def test_no_terminal_answer(ctx):
+    """With no terminal, the answer is printed, and no proposals are asked for."""
+    ctx.clear_requests()
+    result = sual_without_terminal(ctx, "how do I list files")
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    check(result.stdout.decode().strip() == "Mock answer 1 to: how do I list files", f"stdout: {result.stdout!r}")
+    request = ctx.requests()[-1]
+    check("tools" not in request, "proposals were asked for")
+    check("cannot propose commands" in request["messages"][0]["content"], "the system prompt offers proposals")
+
+
+def test_no_terminal_piped(ctx):
+    """Piped input reaches the model with no terminal too, redacted, with a note on stderr."""
+    ctx.clear_requests()
+    result = sual_without_terminal(ctx, "why", stdin=b"GITHUB_TOKEN=s3cr3tvalue\nerror: it broke\n")
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    check(b"1 secret was replaced with [REDACTED]" in result.stderr, f"stderr: {result.stderr!r}")
+    content = ctx.requests()[-1]["messages"][1]["content"]
+    check("error: it broke" in content and "s3cr3tvalue" not in content, f"content: {content!r}")
+
+
+def test_no_terminal_without_question(ctx):
+    result = sual_without_terminal(ctx)
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"no terminal to ask on" in result.stderr, f"stderr: {result.stderr!r}")
+
+
+def test_no_terminal_errors(ctx):
+    """Errors go to stderr with exit status 1. A partial answer ends its line first."""
+    result = sual_without_terminal(ctx, "hi", config=f"api_key = bad\nbase_url = http://127.0.0.1:{ctx.port}/v1\n")
+    check(result.returncode == 1 and result.stdout == b"", f"{result.returncode} {result.stdout!r}")
+    check(b"sual: the API key was rejected (401)" in result.stderr, f"stderr: {result.stderr!r}")
+
+    ctx.scenario("stream_error")
+    result = sual_without_terminal(ctx, "hi")
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(result.stdout == b"Partial answer \n", f"stdout: {result.stdout!r}")
+    check(b"sual: model overloaded" in result.stderr, f"stderr: {result.stderr!r}")
+
+
+def test_command_line(ctx):
+    """--help, --version, `init bash`, and the errors for bad arguments."""
+    with open(os.path.join(ROOT, "build.zig.zon")) as f:
+        version = next(l.split('"')[1] for l in f if l.strip().startswith(".version"))
+    cases = [
+        (["--help"], 0, b"Usage:", b""),
+        (["-h"], 0, b"Usage:", b""),
+        (["--version"], 0, f"sual {version}\n".encode(), b""),
+        (["-V"], 0, f"sual {version}\n".encode(), b""),
+        (["init", "bash"], 0, b"# sual integration for bash", b""),
+        (["--nope"], 1, b"", b"sual: unknown option `--nope`. Try `sual --help`"),
+        (["init", "zsh"], 1, b"", b"`sual init` supports only bash"),
+        (["init"], 1, b"", b"`sual init` supports only bash"),
+    ]
+    for args, status, out, err in cases:
+        result = sual_without_terminal(ctx, *args, config=False)
+        check(result.returncode == status, f"{args}: exit status {result.returncode}")
+        check(out in result.stdout, f"{args}: stdout {result.stdout[:200]!r}")
+        check(err in result.stderr, f"{args}: stderr {result.stderr!r}")
+
+
+def test_config_errors(ctx):
+    """A bad config line is named with its line number. A config that cannot be read is reported."""
+    result = sual_without_terminal(ctx, "hi", config="model = m\nthis is not a setting\n")
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"/.config/sual/config:2: expected `key = value`" in result.stderr, f"stderr: {result.stderr!r}")
+
+    result = sual_without_terminal(ctx, "hi", config="answer_lines = 500\n")
+    check(b"`answer_lines` must be a number from 1 to 100" in result.stderr, f"stderr: {result.stderr!r}")
+
+    # The config path is a directory.
+    home = tempfile.mkdtemp(prefix="sual-e2e-")
+    ctx.homes.append(home)
+    os.makedirs(os.path.join(home, ".config", "sual", "config"))
+    result = sual_without_terminal(ctx, "hi", config=False, home=home)
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"cannot read" in result.stderr and b".config/sual/config" in result.stderr, f"stderr: {result.stderr!r}")
+
+
+def test_keys_without_proposals(ctx):
+    """Without proposals, Up and Down scroll the answer; Page Down scrolls back;
+    Ctrl+Y has nothing to copy when there is no answer; Ctrl+D quits."""
+    term = ctx.terminal(hooks=False)
+    ctx.scenario("long")
+    term.send("sual a long one\r")
+    term.wait_text("answer line 12")
+    term.wait_text("esc: quit")
+    check("❯" not in term.text(), "proposals were shown without the hooks")
+    term.send(UP + UP)
+    term.wait_text("answer line 5")
+    check("answer line 12" not in term.text(), "Up did not scroll")
+    term.send(b"\x1b[6~")  # Page Down
+    term.wait_text("answer line 12")
+    term.send(DOWN)
+    term.wait_text("answer line 12")
+
+    ctx.scenario("empty")
+    term.send("again\r")
+    term.wait_text("(no answer)")
+    term.send(b"\x19")  # Ctrl+Y
+    term.wait_text("nothing to copy")
+    term.send(b"\x04")  # Ctrl+D with nothing typed
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT.rstrip(), "the prompt")
+    check_no_trace(term, [PROMPT + "sual a long one", PROMPT.rstrip()])
 
 
 # --- Network failures --------------------------------------------------------

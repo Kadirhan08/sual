@@ -230,6 +230,20 @@ pub const Frame = struct {
     }
 };
 
+/// How many screen rows the cursor is below the top of the region, now that
+/// the terminal is `cols` wide. `widths` are the drawn rows, for a terminal
+/// that was `drawn_cols` wide.
+fn rowsAbove(widths: []const usize, cursor_row: usize, cursor_col: usize, drawn_cols: usize, cols: usize) usize {
+    if (cols >= drawn_cols or cols == 0) return cursor_row;
+    // The terminal got narrower. Most terminals rewrap the rows, so count
+    // how many screen rows each drawn row takes now.
+    var n: usize = 0;
+    for (widths[0..cursor_row]) |w| {
+        n += @max(1, (w + cols - 1) / cols);
+    }
+    return n + cursor_col / cols;
+}
+
 /// The notices to show: `fixed`, then how many secrets were redacted.
 pub fn noticeList(gpa: Allocator, fixed: []const []const u8, redacted: usize) Allocator.Error![]const []const u8 {
     if (redacted == 0) return fixed;
@@ -724,14 +738,7 @@ pub const Ui = struct {
 
     /// How many screen rows the cursor is below the top of the region.
     fn rowsAboveCursor(ui: *const Ui, cols: usize) usize {
-        if (cols >= ui.drawn_cols or cols == 0) return ui.cursor_row;
-        // The terminal got narrower. Most terminals rewrap the rows, so
-        // count how many screen rows each drawn row takes now.
-        var n: usize = 0;
-        for (ui.drawn_widths.items[0..ui.cursor_row]) |w| {
-            n += @max(1, (w + cols - 1) / cols);
-        }
-        return n + ui.cursor_col / cols;
+        return rowsAbove(ui.drawn_widths.items, ui.cursor_row, ui.cursor_col, ui.drawn_cols, cols);
     }
 
     fn moveToTop(ui: *const Ui, out: *std.ArrayList(u8), gpa: Allocator, cols: usize) Allocator.Error!void {
@@ -1131,4 +1138,35 @@ test "random frames never leave the screen or the box" {
         }
         try testing.expect(std.unicode.utf8ValidateSlice(f.bytes.items));
     }
+}
+
+test "rows above the cursor after a resize" {
+    const widths = [_]usize{ 79, 79, 79, 79 };
+    // As wide or wider: the rows are where they were drawn.
+    try testing.expectEqual(@as(usize, 3), rowsAbove(&widths, 3, 10, 80, 80));
+    try testing.expectEqual(@as(usize, 3), rowsAbove(&widths, 3, 10, 80, 120));
+    // Half as wide: each 79-column row now takes two screen rows.
+    try testing.expectEqual(@as(usize, 6), rowsAbove(&widths, 3, 10, 80, 40));
+    try testing.expectEqual(@as(usize, 7), rowsAbove(&widths, 3, 50, 80, 40));
+    // Empty rows still take one.
+    try testing.expectEqual(@as(usize, 2), rowsAbove(&.{ 0, 0 }, 2, 0, 80, 40));
+}
+
+test "editor word movement" {
+    const gpa = testing.allocator;
+    var e: Editor = .{};
+    defer e.buf.deinit(gpa);
+    try e.set(gpa, "one  two three");
+    _ = try e.handle(gpa, .word_left);
+    try testing.expectEqual(@as(usize, 9), e.cursor);
+    _ = try e.handle(gpa, .word_left);
+    try testing.expectEqual(@as(usize, 5), e.cursor);
+    _ = try e.handle(gpa, .word_right);
+    try testing.expectEqual(@as(usize, 8), e.cursor);
+    _ = try e.handle(gpa, .home);
+    _ = try e.handle(gpa, .word_right);
+    try testing.expectEqual(@as(usize, 3), e.cursor);
+    _ = try e.handle(gpa, .end);
+    _ = try e.handle(gpa, .word_right);
+    try testing.expectEqual(e.buf.items.len, e.cursor);
 }

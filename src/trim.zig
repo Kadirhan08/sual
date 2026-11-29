@@ -561,3 +561,22 @@ test "random inputs keep the counts and the limits" {
         }
     }
 }
+
+test "a string sequence that ends with ESC backslash" {
+    const line = try cleanLine(testing.allocator, "a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b", 0);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("alinkb", line);
+}
+
+fn trimWithFailures(gpa: Allocator) !void {
+    var t: Trimmer = try .init(gpa, 2, 1024);
+    defer t.deinit();
+    try t.feed("TOKEN=abcdefgh\n-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n");
+    for (0..6) |_| try t.feed("a line of output\n");
+    const r = try t.finish();
+    gpa.free(r.text);
+}
+
+test "no leaks when an allocation fails while trimming" {
+    try testing.checkAllAllocationFailures(testing.allocator, trimWithFailures, .{});
+}
