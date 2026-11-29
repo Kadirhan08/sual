@@ -84,15 +84,21 @@ jobs:
         id: bash-cache
         with:
           path: ~/bash-${{ matrix.version }}
-          key: bash-${{ matrix.version }}-${{ matrix.sha256 }}-${{ runner.os }}
+          key: bash-${{ matrix.version }}-${{ matrix.sha256 }}-gnu17-${{ runner.os }}
 
       # The checksums are of the release tarballs, whose GNU signatures were
-      # checked when they were added here.
+      # checked when they were added here. Older bash is K&R C: GCC 15 reads
+      # `int f();` as C23 does, as a function with no parameters, and GCC 14
+      # made some old-C warnings errors. So C17, with those as warnings.
       - name: Build bash ${{ matrix.version }}
         if: steps.bash-cache.outputs.cache-hit != 'true'
         env:
           VERSION: ${{ matrix.version }}
           SHA256: ${{ matrix.sha256 }}
+          CFLAGS: >-
+            -O2 -std=gnu17
+            -Wno-error=implicit-function-declaration -Wno-error=implicit-int
+            -Wno-error=int-conversion -Wno-error=incompatible-pointer-types
         run: |
           curl -sSfL -o bash.tar.gz "https://ftpmirror.gnu.org/bash/bash-$VERSION.tar.gz"
           echo "$SHA256  bash.tar.gz" | sha256sum -c -
