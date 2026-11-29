@@ -21,22 +21,14 @@ else
   # Runs from readline, so nothing is typed and nothing enters history.
   # sual draws on /dev/tty and prints the chosen command on stdout. The
   # previous command and its exit status go to this call of sual only, and
-  # only when the hooks know that `history 1` is that command: it was
-  # picked from sual, or the record of its command line says it was saved.
+  # only when the prompt hook found that `history 1` is that command.
   __sual_widget() {
-    local __sual_out __sual_last= __sual_saved=
-    if [[ -n ${__sual_pick-} ]]; then
-      __sual_saved=1
-    elif [[ -n ${__sual_dir-} ]]; then
-      local __sual_tag __sual_s __sual_p
-      # 2>/dev/null comes first, so that a missing record says nothing.
-      read -r __sual_tag __sual_s __sual_p __sual_saved _ 2>/dev/null <"$__sual_dir/cmdline.$$"
-      [[ $__sual_tag == '#sual' && $__sual_saved == 1 ]] || __sual_saved=
-    fi
-    if [[ -n $__sual_saved ]]; then
+    local __sual_out __sual_last= __sual_last_status=
+    if [[ -n ${__sual_saved-} ]]; then
       __sual_last=$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null)
+      __sual_last_status=${__sual_status-}
     fi
-    __sual_out=$(SUAL_LAST_COMMAND=$__sual_last SUAL_LAST_STATUS=${__sual_status-} \
+    __sual_out=$(SUAL_LAST_COMMAND=$__sual_last SUAL_LAST_STATUS=$__sual_last_status \
       command sual --widget -- "$READLINE_LINE") || return 0
     if [[ -n $__sual_out ]]; then
       READLINE_LINE=$__sual_out
@@ -68,39 +60,57 @@ else
     export SUAL_SHELL_PID=$$
     export SUAL_STATE_DIR=$__sual_dir
 
-    # Set when a command picked from sual ran at this prompt. It went into
-    # history with `history -s`, not through PS0.
-    __sual_pick=
+    # The state lives in this shell, and the prompt hook keeps it:
+    #
+    #   __sual_status  the exit status of the last command, or empty when
+    #                  other code ran before the hook and $? was its status
+    #   __sual_base    the number of the newest history entry at the last
+    #                  prompt, or after a picked command went into history
+    #   __sual_saved   set when the last command line went into history, so
+    #                  that `history 1` is that command
+    #
+    # A command line went into history when the newest number went up by
+    # exactly one: HISTCONTROL, HISTIGNORE or a leading space can keep a
+    # line out, and `history -d`, `-c` or `-n` change the numbers. Before the
+    # first prompt nothing is known, so a new shell never pairs an old
+    # history line with the status of ~/.bashrc.
+    __sual_status= __sual_exit= __sual_base= __sual_saved= __sual_now=
+
+    # Sets __sual_now to the number of the newest history entry, or to empty.
+    # From bash 5.1 on, HISTCMD is one more than it. Before, HISTCMD is 1
+    # outside a running command, and `history 1` tells.
+    __sual_newest() {
+      if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
+        __sual_now=$((${HISTCMD:-1} - 1))
+      else
+        __sual_now=
+        read -r __sual_now _ < <(HISTTIMEFORMAT='' builtin history 1 2>/dev/null)
+        __sual_now=${__sual_now%\*}
+      fi
+      [[ -n $__sual_now && $__sual_now != *[!0-9]* ]] || __sual_now=
+    }
+
+    # Whether exactly one history entry came since __sual_base.
+    __sual_one_more() {
+      __sual_newest
+      [[ -n $__sual_now && -n $__sual_base ]] && ((__sual_now == __sual_base + 1))
+    }
 
     # PS0 is expanded after a command line is read and before it runs.
-    # Needs bash 4.4. Older versions ignore PS0. It runs in a subshell, so
-    # it keeps its state in the record:
+    # Needs bash 4.4. Older versions ignore PS0. It runs in a subshell, and
+    # writes for sual the record of the command line that runs now:
     #
-    #   #sual STATUS PREVIOUS_SAVED CURRENT_SAVED NEWEST
+    #   #sual STATUS PREVIOUS_SAVED CURRENT_SAVED
     #
     # then the last two history entries. STATUS is the exit status of the
-    # previous command, or -. A command line is saved when the newest
-    # history number goes up by one for it; HISTCONTROL, HISTIGNORE and a
-    # leading space can keep a line out. (HISTCMD would say the same, but
-    # before bash 5.1 it is always 1 here.) The first command line of a
-    # shell has no previous one, so an old history line is never paired
-    # with the status of ~/.bashrc.
+    # previous command, or -.
     __sual_ps0() {
-      local record="$__sual_dir/cmdline.$$" tag old_status old_previous old_current old_newest
-      local newest current=0 previous=0
-      read -r tag old_status old_previous old_current old_newest <"$record"
-      read -r newest _ < <(HISTTIMEFORMAT='' builtin history 1)
-      newest=${newest%\*}
-      if [[ $tag != '#sual' || -z $old_newest ]]; then
-        current=1
-      else
-        (( newest - old_newest - ${__sual_pick:-0} == 1 )) && current=1
-        if [[ -n $__sual_pick ]]; then previous=1; else previous=$old_current; fi
-      fi
+      local current=0
+      __sual_one_more && current=1
       {
-        printf '#sual %s %s %s %s\n' "${__sual_status:--}" "$previous" "$current" "$newest"
+        printf '#sual %s %s %s\n' "${__sual_status:--}" "${__sual_saved:-0}" "$current"
         HISTTIMEFORMAT='' builtin history 2
-      } >|"$record"
+      } >|"$__sual_dir/cmdline.$$"
     } 2>/dev/null
 
     # Reads a chosen command, if sual saved one, and lets the user confirm
@@ -125,17 +135,20 @@ else
     # Runs first in the hook, right after $? is saved.
     __sual_begin() {
       __sual_exit=$__sual_status
-      __sual_pick=
       # When other code runs before the hook, as with a later
       # PROMPT_COMMAND="history -a; $PROMPT_COMMAND", $? was its status.
       [[ $PROMPT_COMMAND == "$__sual_hook"* ]] || __sual_status=
+      if __sual_one_more; then __sual_saved=1; else __sual_saved=; fi
+      __sual_base=$__sual_now
     }
 
-    # A picked command ran. It is in history (history -s), and its status is
-    # the one to keep.
+    # A picked command ran. Its status is the one to keep, and it is the
+    # last command if `history -s` put it into history: HISTIGNORE and
+    # HISTCONTROL apply there too.
     __sual_picked() {
       __sual_exit=$__sual_status
-      __sual_pick=1
+      if __sual_one_more; then __sual_saved=1; else __sual_saved=; fi
+      __sual_base=$__sual_now
     }
 
     # Leaves $? as it was for the code that runs after the hook.
@@ -148,10 +161,12 @@ else
     # hook goes first, so that $? is still the status of the last command.
     __sual_hook='__sual_status=$?; __sual_begin; __sual_take && { eval -- "$__sual_line"; __sual_status=$?; __sual_picked; }; __sual_end'
 
-    # PROMPT_COMMAND can be an array from bash 5.1 on. `declare -p` tells,
-    # on every version; ${PROMPT_COMMAND@a} is an error before bash 4.4, and
-    # an error there would stop this whole block.
-    if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
+    # PROMPT_COMMAND can be an array from bash 5.1 on. Before, bash runs
+    # only its first element, so the hook goes in front of that one, as for
+    # a plain string. `declare -p` tells on every version; ${PROMPT_COMMAND@a}
+    # is an error before bash 4.4, and an error here would stop this block.
+    if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))) &&
+      [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
       if [[ " ${PROMPT_COMMAND[*]} " != *__sual_take* ]]; then
         PROMPT_COMMAND=("$__sual_hook" "${PROMPT_COMMAND[@]}")
       fi

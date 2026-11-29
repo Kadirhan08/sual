@@ -520,7 +520,7 @@ test "random inputs keep the counts and the limits" {
     var prng: std.Random.DefaultPrng = .init(0x7121);
     const r = prng.random();
     const pieces = [_][]const u8{
-        "x",                           "word ",                     "\t",           "\r", "\x1b[1m", "\xff", "\u{4f60}", "TOKEN=abcdef ", "gsk_abcdefghijklmnopqrstuvwxyz ",
+        "x",                           "word ",                     "\t",           "\r", "\x1b[1m", "\xff", "\u{4f60}", "TOKEN=abcdef ", "gsk_abcdefghij0123456789klmnop ",
         "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "MIIEvQIBADAN",
     };
     var input: std.ArrayList(u8) = .empty;
@@ -554,7 +554,7 @@ test "random inputs keep the counts and the limits" {
         try testing.expectEqual(total, output_lines - markers + result.removed_lines);
         try testing.expect(result.text.len <= max_bytes + 64);
         try testing.expect(std.unicode.utf8ValidateSlice(result.text));
-        if (std.mem.indexOf(u8, result.text, "gsk_abcdefghijklmnopqrstuvwxyz")) |at| {
+        if (std.mem.indexOf(u8, result.text, "gsk_abcdefghij0123456789klmnop")) |at| {
             const from = std.mem.lastIndexOfScalar(u8, result.text[0..at], '\n') orelse 0;
             std.debug.print("\nsurvived: {s}\n", .{result.text[from..@min(result.text.len, at + 60)]});
             return error.TestUnexpectedResult;

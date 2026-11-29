@@ -267,24 +267,25 @@ const Prefix = struct {
     min_body: usize,
     /// The body may hold dots, as a JSON Web Token does.
     dots: bool = false,
-    /// The prefix must start a word. Short prefixes such as `sk-` occur
-    /// inside ordinary words ("risk-..."); distinctive ones like `ghp_` do
-    /// not, and match even when glued to the text before them.
+    /// The prefix must start a word. Most prefixes can end an ordinary
+    /// word ("risk-", "task_", "network_", "highs_"). A few distinctive
+    /// ones like `ghp_` cannot, and match even when glued to the text
+    /// before them, if the body has a digit, as real tokens do.
     boundary: bool = true,
 };
 
 const prefixes = [_]Prefix{
     .{ .text = "gsk_", .min_body = 20, .boundary = false }, // Groq
     .{ .text = "sk-", .min_body = 20 }, // OpenAI, Anthropic (sk-ant-...)
-    .{ .text = "sk_live_", .min_body = 16, .boundary = false }, // Stripe
-    .{ .text = "sk_test_", .min_body = 16, .boundary = false },
-    .{ .text = "rk_live_", .min_body = 16, .boundary = false },
-    .{ .text = "rk_test_", .min_body = 16, .boundary = false },
-    .{ .text = "whsec_", .min_body = 20, .boundary = false },
+    .{ .text = "sk_live_", .min_body = 16 }, // Stripe
+    .{ .text = "sk_test_", .min_body = 16 },
+    .{ .text = "rk_live_", .min_body = 16 },
+    .{ .text = "rk_test_", .min_body = 16 },
+    .{ .text = "whsec_", .min_body = 20 },
     .{ .text = "ghp_", .min_body = 20, .boundary = false }, // GitHub
     .{ .text = "gho_", .min_body = 20, .boundary = false },
     .{ .text = "ghu_", .min_body = 20, .boundary = false },
-    .{ .text = "ghs_", .min_body = 20, .boundary = false },
+    .{ .text = "ghs_", .min_body = 20 },
     .{ .text = "ghr_", .min_body = 20, .boundary = false },
     .{ .text = "github_pat_", .min_body = 20, .boundary = false },
     .{ .text = "glpat-", .min_body = 16, .boundary = false }, // GitLab
@@ -297,7 +298,7 @@ const prefixes = [_]Prefix{
     .{ .text = "AIza", .min_body = 30 }, // Google API keys
     .{ .text = "npm_", .min_body = 30 },
     .{ .text = "hf_", .min_body = 30 }, // Hugging Face
-    .{ .text = "pypi-", .min_body = 30, .boundary = false },
+    .{ .text = "pypi-", .min_body = 30 },
     .{ .text = "eyJ", .min_body = 30, .dots = true }, // JSON Web Tokens
 };
 
@@ -319,6 +320,7 @@ fn prefixedTokens(gpa: Allocator, s: []const u8, count: *usize) Allocator.Error!
                 const end = if (p.dots) runEnd(s, body_start, isTokenOrDot) else runEnd(s, body_start, isTokenChar);
                 if (end - body_start < p.min_body) continue;
                 if (p.dots and std.mem.count(u8, s[body_start..end], ".") < 2) continue;
+                if (!at_boundary and std.mem.indexOfAny(u8, s[body_start..end], "0123456789") == null) continue;
                 try r.replace(i, end);
                 i = end;
                 continue :outer;
@@ -635,8 +637,23 @@ test "passwords on command lines" {
 
 test "distinctive prefixes need no word boundary" {
     try expectRedacted("key:x[REDACTED]", 1, "key:xgsk_abcdefghijklmnopqrstuvwxyz0123");
+    // Glued, but no digit: a word, not a token.
+    try expectRedacted("xgsk_abcdefghijklmnopqrstuvwxyz", 0, "xgsk_abcdefghijklmnopqrstuvwxyz");
     try expectRedacted("risk-assessment-framework-version-two", 0, "risk-assessment-framework-version-two");
     try expectRedacted("FASIA0123456789ABCDEF", 0, "FASIA0123456789ABCDEF");
+}
+
+test "snake_case words are not tokens" {
+    const words = [_][]const u8{
+        "tests/network_test_connection_timeout_handling.py",
+        "test_create_task_test_environment_with_defaults",
+        "benchmark_test_results_for_the_new_parser_v2",
+        "framework_test_suite_configuration_loader_01",
+        "disk_test_partition_layout_verification_2024",
+        "daily_highs_and_lows_by_region_2024",
+        "my-company-pypi-mirror-for-internal-packages-01",
+    };
+    for (words) |w| try expectRedacted(w, 0, w);
 }
 
 test "Stripe keys" {
@@ -666,7 +683,7 @@ test "random lines never crash, and planted secrets never survive" {
         .{ .prefix = "ghp_", .body = 36, .glued = true },
         .{ .prefix = "github_pat_", .body = 40, .glued = true },
         .{ .prefix = "sk-proj-", .body = 40 },
-        .{ .prefix = "sk_live_", .body = 24, .glued = true },
+        .{ .prefix = "sk_live_", .body = 24 },
         .{ .prefix = "xoxb-", .body = 30, .glued = true },
         .{ .prefix = "glpat-", .body = 20, .glued = true },
         .{ .prefix = "AKIA", .body = 16, .upper = true },
@@ -685,6 +702,7 @@ test "random lines never crash, and planted secrets never survive" {
         const body = try gpa.alloc(u8, shape.body);
         const alphabet = if (shape.upper) "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" else "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123456789";
         for (body) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        body[r.uintLessThan(usize, body.len)] = '7'; // Real tokens have a digit.
         // A distinctive prefix is found even when glued to the text before.
         try input.appendSlice(gpa, if (shape.glued and r.boolean()) "x" else " ");
         try input.appendSlice(gpa, shape.prefix);

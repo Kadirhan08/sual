@@ -17,7 +17,7 @@ The HTML report is zig-out/coverage/merged/index.html.
 """
 
 import os
-import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -90,10 +90,12 @@ def main():
     wrapper_dir = os.path.join(OUT, "wrapper")
     os.makedirs(wrapper_dir)
     wrapper = os.path.join(wrapper_dir, "sual")
+    # Every path is quoted for the shell. Only the report directory is
+    # built at run time, from the process ID.
     with open(wrapper, "w") as f:
         f.write(
             "#!/bin/sh\n"
-            f'exec "{kcov}" {include} "{runs}/e2e-$$" "{sual}" "$@"\n'
+            f'exec {shlex.quote(kcov)} {shlex.quote(include)} {shlex.quote(runs)}/e2e-"$$" {shlex.quote(sual)} "$@"\n'
         )
     os.chmod(wrapper, os.stat(wrapper).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     env = dict(os.environ, SUAL_TEST_BIN_DIR=wrapper_dir)

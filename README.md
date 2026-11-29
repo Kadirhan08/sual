@@ -76,9 +76,11 @@ The line sets up the Ctrl+G key binding and the hooks that let sual place a
 command on your prompt line. It needs bash 4.0 or newer. Some parts need a
 newer bash:
 
-* bash 4.4: recording the piping command line and the previous command,
-  and a confirm line that looks like your prompt (before 4.4 it is `$ `).
-* bash 5.1: `PROMPT_COMMAND` as an array, if you use one.
+* bash 4.4: recording the piping command line, the previous command for a
+  typed `sual`, and a confirm line that looks like your prompt (before 4.4
+  it is `$ `). Ctrl+G sends the previous command on any version.
+* bash 5.1: `PROMPT_COMMAND` as an array. Before 5.1, bash runs only the
+  first element of an array, and sual's hook joins that element.
 
 CI runs the end-to-end tests with bash 4.3, 4.4, 5.0, 5.1, 5.2 and 5.3.
 
@@ -210,12 +212,16 @@ sual sends your question to `base_url`, with:
 * **Session context**, unless `context = off`: the working directory (your
   home directory is written as `~`), the distribution name from
   `/etc/os-release`, and the command you ran before asking, with its exit
-  status. The last two need the shell integration and bash 4.4. The previous command is
-  sent only when it is known to be the last one that ran: a command kept
-  out of history (a leading space with `HISTCONTROL=ignorespace`, a repeat
-  with `ignoredups`) is not sent, and neither is an older one in its place.
-  The exit status is left out when other code runs before sual's hook in
-  `PROMPT_COMMAND`, because `$?` is then that code's status.
+  status. The last two need the shell integration, and for a typed `sual`
+  bash 4.4. The previous command is sent only when it is known to be the
+  last one that ran: one history entry came since the prompt before. A
+  command kept out of history (a leading space with
+  `HISTCONTROL=ignorespace`, a repeat with `ignoredups`, `HISTIGNORE`) is
+  not sent, and neither is an older one in its place; nor is anything after
+  `history -d`, `-c` or `-n` changed the list, nor anything in a new shell
+  before its first command. The exit status is left out when other code
+  runs before sual's hook in `PROMPT_COMMAND`, because `$?` is then that
+  code's status.
 
 Before anything is sent, the question included, sual replaces likely
 secrets with `[REDACTED]`:
@@ -251,11 +257,14 @@ finds it, shows it on an editable line that looks like the prompt, and runs
 it with `eval` in the shell itself when you press Enter. It also adds it to
 history.
 
-The `PS0` hook records the command line that is running and the one before
-it, the exit status of the one before it, and whether each of the two was
-saved to history. The key binding passes the previous command and its
-status to sual directly. The hook leaves `$?` as it found it for code that
-runs after it in `PROMPT_COMMAND`.
+At each prompt, the `PROMPT_COMMAND` hook notes the exit status of the last
+command and whether its line went into history. The `PS0` hook writes that
+to a file for a typed `sual`, with the line that is running and the one
+before it. The key binding passes the previous command and its status to
+sual directly. The hook leaves `$?` as it found it for code that runs after
+it in `PROMPT_COMMAND`. Before bash 5.1 the hook runs `history 1` once at
+each prompt to read the newest history number; from 5.1 on, `HISTCMD`
+gives it.
 
 The hooks keep their files in `$XDG_RUNTIME_DIR/sual-$UID`, or in
 `/tmp/sual-$UID` when `XDG_RUNTIME_DIR` is not set. The directory is

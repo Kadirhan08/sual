@@ -204,12 +204,15 @@ class Terminal:
         return [e for e in entries if "history -w" not in e]
 
     def close(self):
-        try:
-            os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
-        except OSError:
-            pass
-        os.close(self.fd)
+        # Also called on a Terminal whose __init__ failed half way.
+        if hasattr(self, "pid"):
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+                os.waitpid(self.pid, 0)
+            except OSError:
+                pass
+        if hasattr(self, "fd"):
+            os.close(self.fd)
 
 
 class Tmux:
@@ -353,7 +356,24 @@ class Tmux:
         return sorted(name for name in os.listdir(self.state_dir) if name.startswith("pending."))
 
     def close(self):
+        # Also called on a Tmux whose __init__ failed half way.
+        if not hasattr(self, "env"):
+            return
+        panes = subprocess.run(
+            ["tmux", "-S", self.socket, "list-panes", "-a", "-F", "#{pane_pid}"],
+            env=self.env, capture_output=True, text=True,
+        ).stdout.split()
         subprocess.run(["tmux", "-S", self.socket, "kill-server"], env=self.env, capture_output=True)
+        # The pane shells write their history as they exit. Wait, so that
+        # they do not write into a home directory that is being removed.
+        deadline = time.time() + 5
+        for pid in (int(p) for p in panes if p.isdigit()):
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.02)
 
 
 class Context:
@@ -364,17 +384,20 @@ class Context:
         self.homes = []
 
     def terminal(self, **kwargs):
-        home = tempfile.mkdtemp(prefix="sual-e2e-")
-        self.homes.append(home)
-        term = Terminal(home, self.port, **kwargs)
-        self.terminals.append(term)
-        return term
+        return self._start(Terminal, kwargs)
 
     def tmux(self, **kwargs):
+        return self._start(Tmux, kwargs)
+
+    def _start(self, cls, kwargs):
+        """Registers the object for cleanup before its __init__ runs, so
+        that a shell or tmux server started by an __init__ that then fails
+        (or times out) is still stopped."""
         home = tempfile.mkdtemp(prefix="sual-e2e-")
         self.homes.append(home)
-        term = Tmux(home, self.port, **kwargs)
+        term = cls.__new__(cls)
         self.terminals.append(term)
+        term.__init__(home, self.port, **kwargs)
         return term
 
     def requests(self):
@@ -395,15 +418,23 @@ class Context:
             response.read()
 
     def cleanup(self):
+        """Stops what the test started. Raises the first error, after
+        cleaning up everything else."""
+        errors = []
         for term in self.terminals:
             try:
                 term.close()
-            except Exception:
-                pass
+            except Exception as error:
+                errors.append(f"closing {type(term).__name__}: {error!r}")
         for home in self.homes:
             shutil.rmtree(home, ignore_errors=True)
         self.terminals, self.homes = [], []
-        self.scenario("normal")
+        try:
+            self.scenario("normal")
+        except Exception as error:
+            errors.append(f"resetting the mock server: {error!r}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
 
 def check(condition, message):
@@ -798,9 +829,13 @@ def test_existing_prompt_command(ctx):
 
 
 def test_array_prompt_command(ctx):
-    needs_bash(5, 1, "an array PROMPT_COMMAND")
+    """An array PROMPT_COMMAND keeps working. Before bash 5.1 only its first
+    element runs, so the hook joins that element instead of going before it."""
     term = ctx.terminal(extra_rc="PROMPT_COMMAND=('__a=1' '__b=2')\n")
-    term.run('echo "${#PROMPT_COMMAND[@]} $__a $__b"', "3 1 2")
+    if BASH_VERSION >= (5, 1):
+        term.run('echo "${#PROMPT_COMMAND[@]} $__a $__b"', "3 1 2")
+    else:
+        term.run('echo "${#PROMPT_COMMAND[@]} $__a ${__b-unset}"', "2 1 unset")
     term.send("sual hi\r")
     term.wait_text("enter: use command")
     term.send(ENTER)
@@ -862,7 +897,6 @@ def test_context_from_typed_form(ctx):
 
 def test_context_from_key_binding(ctx):
     """The key binding passes the previous command and its status."""
-    needs_bash(4, 4, "PS0, which records the previous command")
     term = ctx.terminal()
     term.run("ls /nope")
     ctx.clear_requests()
@@ -1226,6 +1260,87 @@ def test_keys_without_proposals(ctx):
     check_no_trace(term, [PROMPT + "sual a long one", PROMPT.rstrip()])
 
 
+def last_command_sent(ctx):
+    """The previous command the last request named, or None."""
+    for line in system_prompt(ctx).splitlines():
+        if line.startswith("- The command the user ran last: "):
+            return line[len("- The command the user ran last: "):]
+    return None
+
+
+def ask_with_key_binding(term, question="why"):
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send(question + "\r")
+    term.wait_text("enter: use command")
+    term.send(ESC)
+    term.wait_gone(HINT)
+
+
+def test_set_u(ctx):
+    """With `set -u` in the shell, the key binding and the typed form work."""
+    term = ctx.terminal(extra_rc="set -u\n")
+    term.run("false")
+    ctx.clear_requests()
+    term.send(CTRL_G)
+    term.wait_text("enter: ask")
+    term.send("why\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == PROMPT + "echo picked-1 && cd /tmp", "the command on the prompt")
+    check(last_command_sent(ctx) == "false", f"last command: {last_command_sent(ctx)!r}")
+    term.send(b"\x15")
+    term.send("sual hi\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
+    term.send(b"\x15\r")
+    check("unbound variable" not in term.text(), f"an error at the prompt:\n{term.text()}")
+
+
+def test_context_first_command_kept_out_of_history(ctx):
+    """In a new shell, a first command that history leaves out is not
+    replaced with the last line of an older session."""
+    term = ctx.terminal(extra_rc='HISTCONTROL=ignorespace\nprintf "%s\\n" "rm -rf old-thing" > "$HISTFILE"\n')
+    term.run(" (exit 7)")
+    ctx.clear_requests()
+    ask_with_key_binding(term)
+    check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")
+
+
+def test_context_history_edited_by_the_command(ctx):
+    """A command that deletes its own history line is not replaced with the
+    line before it."""
+    term = ctx.terminal()
+    term.run("echo first")
+    term.run("false secret; history -d $HISTCMD")
+    ctx.clear_requests()
+    ask_with_key_binding(term)
+    check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")
+
+
+def test_pick_kept_out_of_history(ctx):
+    """A pick that HISTIGNORE keeps out of history does not throw off what
+    comes after it."""
+    term = ctx.terminal(extra_rc="HISTIGNORE='echo picked*'\n")
+    term.send("sual go\r")
+    term.wait_text("enter: use command")
+    term.send(ENTER)
+    term.wait_for(lambda: term.line_at_cursor() == CONFIRM + "echo picked-1 && cd /tmp", "the confirm line")
+    term.send(ENTER)
+    term.wait_text("picked-1\n")
+    # Right after it, the key binding does not name `sual go` as the last command.
+    ctx.clear_requests()
+    ask_with_key_binding(term)
+    check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")
+    if HAS_PS0:
+        # The next piping command line is still recorded.
+        ctx.clear_requests()
+        ask_and_quit(term, 'echo x | sual "what"')
+        content = ctx.requests()[-1]["messages"][1]["content"]
+        check('echo x | sual "what"' in content, f"command line missing:\n{content}")
+
+
 # --- Network failures --------------------------------------------------------
 
 
@@ -1535,24 +1650,28 @@ def run_one(test, ctx):
     signal.alarm(TEST_TIMEOUT)
     try:
         test(ctx)
-        return f"ok    {name}", False
+        line, failed = f"ok    {name}", False
     except Skip as skip:
-        return f"skip  {name}: {skip}", False
+        line, failed = f"skip  {name}: {skip}", False
     except Failure as failure:
-        return f"FAIL  {name}\n      {failure}", True
+        line, failed = f"FAIL  {name}\n      {failure}", True
     except TimedOut:
-        return f"FAIL  {name}\n      took longer than {TEST_TIMEOUT} seconds", True
+        line, failed = f"FAIL  {name}\n      took longer than {TEST_TIMEOUT} seconds", True
     except Exception:
         # A bug in the test itself, or an error it did not expect. It fails
         # this test only.
         trace = traceback.format_exc().rstrip().splitlines()[-12:]
-        return f"FAIL  {name}\n      unexpected error:\n" + "\n".join("      " + l for l in trace), True
+        line, failed = f"FAIL  {name}\n      unexpected error:\n" + "\n".join("      " + l for l in trace), True
     finally:
         signal.alarm(0)
-        try:
-            ctx.cleanup()
-        except Exception as error:
-            print(f"      cleanup after {name} failed: {error}", flush=True)
+    # A test that cannot be cleaned up after fails too, with its own result.
+    try:
+        ctx.cleanup()
+    except Exception as error:
+        if not failed:
+            line = f"FAIL  {name}"
+        line, failed = f"{line}\n      cleanup failed: {error}", True
+    return line, failed
 
 
 def run_tests(tests):
