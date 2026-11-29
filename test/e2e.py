@@ -1313,7 +1313,8 @@ def test_context_history_edited_by_the_command(ctx):
     line before it."""
     term = ctx.terminal()
     term.run("echo first")
-    term.run("false secret; history -d $HISTCMD")
+    # Deletes its own entry, the newest. ($HISTCMD would do on bash 5.1+.)
+    term.run("false secret; history -d $(HISTTIMEFORMAT= history 1 | { read -r n _; echo ${n%[*]}; })")
     ctx.clear_requests()
     ask_with_key_binding(term)
     check(last_command_sent(ctx) is None, f"sent {last_command_sent(ctx)!r}")

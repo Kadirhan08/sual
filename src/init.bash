@@ -86,6 +86,8 @@ else
         __sual_now=
         read -r __sual_now _ < <(HISTTIMEFORMAT='' builtin history 1 2>/dev/null)
         __sual_now=${__sual_now%\*}
+        # No entries yet, with history on: the newest number is 0.
+        [[ -z $__sual_now && -o history ]] && __sual_now=0
       fi
       [[ -n $__sual_now && $__sual_now != *[!0-9]* ]] || __sual_now=
     }
