@@ -155,6 +155,9 @@ pub const StreamParser = struct {
     /// How many calls have been reported to the sink.
     reported: usize = 0,
     done: bool = false,
+    /// Set by the first `data:` line. A reply without one is not an event
+    /// stream, such as an HTML page from a proxy.
+    saw_data: bool = false,
     /// Set when the stream carried an error object.
     error_message: ?[]const u8 = null,
 
@@ -195,6 +198,7 @@ pub const StreamParser = struct {
         if (p.done or !std.mem.startsWith(u8, line, "data:")) return;
         const data = std.mem.trim(u8, line["data:".len..], " ");
         if (data.len == 0) return;
+        p.saw_data = true;
         if (std.mem.eql(u8, data, "[DONE]")) {
             try p.finish();
             return;
@@ -342,6 +346,18 @@ pub fn appendVisible(gpa: Allocator, out: *std.ArrayList(u8), raw: []const u8) A
     }
 }
 
+/// Sends a request body and feeds the streamed reply into a parser. `Client`
+/// does it over HTTP. Tests put a fake in its place.
+pub const Transport = struct {
+    context: *anyopaque,
+    streamFn: *const fn (context: *anyopaque, body: []const u8, parser: *StreamParser, failure: *[]const u8) Client.Error!void,
+
+    /// On failure, `failure` holds a message for the user.
+    pub fn stream(t: Transport, body: []const u8, parser: *StreamParser, failure: *[]const u8) Client.Error!void {
+        return t.streamFn(t.context, body, parser, failure);
+    }
+};
+
 pub const Client = struct {
     gpa: Allocator,
     io: Io,
@@ -382,13 +398,25 @@ pub const Client = struct {
         c.http.deinit();
     }
 
+    pub fn transport(c: *Client) Transport {
+        return .{ .context = c, .streamFn = streamOpaque };
+    }
+
+    fn streamOpaque(context: *anyopaque, body: []const u8, parser: *StreamParser, failure: *[]const u8) Error!void {
+        const c: *Client = @ptrCast(@alignCast(context));
+        return c.stream(body, parser, failure);
+    }
+
     /// Sends `body` and feeds the streamed reply into `parser`. On failure,
     /// `failure` holds a message for the user, allocated in the parser's
     /// arena.
     pub fn stream(c: *Client, body: []const u8, parser: *StreamParser, failure: *[]const u8) Error!void {
         // A more exact cause than `ReadFailed`, when the connection has one.
         var detail: ?[]const u8 = null;
-        c.streamInner(body, parser, failure, &detail) catch |err| switch (err) {
+        // Whether the response head arrived: after it, a network error means
+        // the connection was lost, not that the server could not be reached.
+        var got_head = false;
+        c.streamInner(body, parser, failure, &detail, &got_head) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.OutOfMemory => return error.OutOfMemory,
             error.ApiError => {
@@ -408,8 +436,12 @@ pub const Client = struct {
                 try c.io.checkCancel();
                 failure.* = try std.fmt.allocPrint(
                     parser.arena,
-                    "network error: could not reach {s} ({s})",
-                    .{ hostOf(c.url), detail orelse @errorName(err) },
+                    "network error: {s} {s} ({s})",
+                    .{
+                        if (got_head) "the connection was lost to" else "could not reach",
+                        hostOf(c.url),
+                        detail orelse @errorName(err),
+                    },
                 );
                 return error.ApiError;
             },
@@ -422,6 +454,7 @@ pub const Client = struct {
         parser: *StreamParser,
         failure: *[]const u8,
         detail: *?[]const u8,
+        got_head: *bool,
     ) !void {
         const uri = std.Uri.parse(c.url) catch return error.InvalidUrl;
 
@@ -453,6 +486,7 @@ pub const Client = struct {
             return err;
         };
         const status = response.head.status;
+        got_head.* = true;
 
         const transfer_buffer = try c.gpa.alloc(u8, 256 * 1024);
         defer c.gpa.free(transfer_buffer);
@@ -478,6 +512,7 @@ pub const Client = struct {
             try parser.feedLine(scratch_state.allocator(), line);
             if (parser.done) break;
         }
+        if (!parser.saw_data) return error.InvalidResponse;
         try parser.finish();
     }
 };
@@ -710,4 +745,18 @@ test "http errors are described" {
 test "host of a url" {
     try testing.expectEqualStrings("api.groq.com", hostOf("https://api.groq.com/openai/v1/chat/completions"));
     try testing.expectEqualStrings("127.0.0.1", hostOf("http://127.0.0.1:8080/v1"));
+}
+
+test "only data lines count as an event stream" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ts: TestSink = .{ .gpa = arena };
+    var p: StreamParser = .{ .arena = arena, .sink = ts.sink() };
+    try p.feedLine(arena, "<html><body>Login</body></html>");
+    try p.feedLine(arena, ": a comment");
+    try p.feedLine(arena, "data:");
+    try testing.expect(!p.saw_data);
+    try p.feedLine(arena, "data: {\"choices\":[]}");
+    try testing.expect(p.saw_data);
 }

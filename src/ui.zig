@@ -422,7 +422,10 @@ pub const View = struct {
 
         const first_proposal = if (v.selected >= proposal_rows) v.selected + 1 - proposal_rows else 0;
         for (first_proposal..first_proposal + proposal_rows) |i| {
-            const command = v.proposals.items[i];
+            // Proposals are cleaned when they are parsed. Clean them again
+            // here, as the answer is: what reaches the terminal is the
+            // frame's to guard.
+            const command = try text.sanitize(gpa, v.proposals.items[i], false);
             const fits = text.width(command) <= inner - 2;
             const shown = if (fits) command else text.fit(command, inner - 5);
             const tail: []const u8 = if (fits) "" else "...";
@@ -1061,4 +1064,71 @@ test "the redaction notice" {
     const two = try noticeList(gpa, &fixed, 1);
     try testing.expectEqualStrings("1 secret was replaced with [REDACTED] before sending", two[1]);
     try testing.expectEqualStrings("3 secrets were replaced with [REDACTED] before sending", try redactedNotice(gpa, 3));
+}
+
+/// A random string from pieces that are hard to lay out: wide characters,
+/// combining marks, escape sequences, tabs, line breaks, invalid UTF-8.
+fn randomText(gpa: Allocator, r: std.Random, max_pieces: usize) Allocator.Error![]const u8 {
+    const pieces = [_][]const u8{
+        "a",      "word",      " ",    "  ",       "-", "\u{4f60}",                          "e\u{301}", "\x1b[31m", "\x1b]0;x\x07", "\t", "\n",
+        "\u{9b}", "\u{1f642}", "\xff", "\xe2\x82", "|", "verylongwordwithoutanyspacesatall",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    for (0..r.uintLessThan(usize, max_pieces + 1)) |_| {
+        try out.appendSlice(gpa, pieces[r.uintLessThan(usize, pieces.len)]);
+    }
+    return out.items;
+}
+
+test "random frames never leave the screen or the box" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5ea1);
+    const r = prng.random();
+
+    for (0..3000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const gpa = arena_state.allocator();
+        const color = r.boolean();
+        var v: View = .{
+            .state = switch (r.uintLessThan(u8, 3)) {
+                0 => .asking,
+                1 => .waiting,
+                else => .answered,
+            },
+            .question = try randomText(gpa, r, 12),
+            .answer_lines = r.intRangeAtMost(usize, 1, 10),
+            .look = .{ .color = color, .unicode = r.boolean() },
+            .expanded = r.boolean(),
+            .scroll = r.uintLessThan(usize, 60),
+            .tick = r.uintLessThan(usize, 100),
+        };
+        try v.answer.appendSlice(gpa, try randomText(gpa, r, 80));
+        for (0..r.uintLessThan(usize, 10)) |_| try v.proposals.append(gpa, try randomText(gpa, r, 10));
+        if (v.proposals.items.len > 0) v.selected = r.uintLessThan(usize, v.proposals.items.len);
+        if (r.uintLessThan(u8, 5) == 0) v.failure = try randomText(gpa, r, 20);
+        if (r.uintLessThan(u8, 4) == 0) v.status = "copied the command";
+        var notices: std.ArrayList([]const u8) = .empty;
+        for (0..r.uintLessThan(usize, 3)) |_| try notices.append(gpa, try text.sanitize(gpa, try randomText(gpa, r, 15), false));
+        v.notices = notices.items;
+        try v.editor.set(gpa, try text.sanitize(gpa, try randomText(gpa, r, 15), false));
+        for (0..r.uintLessThan(usize, 20)) |_| _ = try v.editor.handle(gpa, .left);
+
+        const cols = r.intRangeAtMost(usize, 1, 120);
+        const rows = r.intRangeAtMost(usize, 1, 40);
+        const f = try v.frame(gpa, cols, rows);
+        const width = @max(cols, 12) - 1;
+        try testing.expect(f.rows() >= 2);
+        try testing.expect(f.rows() <= @max(rows, 4) - 1);
+        for (f.widths.items) |w| try testing.expectEqual(width, w);
+        try testing.expect(f.cursor_row < f.rows());
+        if (f.cursor_visible) try testing.expect(f.cursor_col < width);
+        // Model text never reaches the terminal as control bytes. Without
+        // colors, the frame holds no escape byte at all.
+        for (f.bytes.items) |c| {
+            if (c == 0x1b) try testing.expect(color);
+            if (c < 0x20 and c != 0x1b) try testing.expect(c == '\r' or c == '\n');
+        }
+        try testing.expect(std.unicode.utf8ValidateSlice(f.bytes.items));
+    }
 }

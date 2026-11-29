@@ -613,7 +613,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer tty.close();
 
-    var session: session_mod.Session = try .init(arena, io, &client, .{
+    var session: session_mod.Session = try .init(arena, io, client.transport(), .{
         .model = config.model,
         .effort = config.thinking.effort(),
         .with_tool = can_propose,
@@ -796,4 +796,75 @@ test "os-release" {
     try testing.expectEqualStrings("Ubuntu 24.04.1 LTS", (try parseOsRelease(arena, "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n")).?);
     try testing.expectEqualStrings("Arch Linux", (try parseOsRelease(arena, "PRETTY_NAME='Arch Linux'\n")).?);
     try testing.expect((try parseOsRelease(arena, "NAME=x\n")) == null);
+}
+
+test "loadConfig: the file, the permission warning, and the environment" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "api_key = from_file\nmodel = m2\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "config", arena);
+    var env: std.process.Environ.Map = .init(arena);
+
+    // Readable by the group or others: a warning that names the fix.
+    for ([_]linux.mode_t{ 0o644, 0o640, 0o604 }) |mode| {
+        try testing.expectEqual(@as(usize, 0), linux.chmod(path, mode));
+        var warning: ?[]const u8 = null;
+        const config = try loadConfig(arena, io, &env, path, &warning);
+        try testing.expectEqualStrings("from_file", config.api_key.?);
+        try testing.expectEqualStrings("m2", config.model);
+        try testing.expect(std.mem.indexOf(u8, warning.?, "chmod 600") != null);
+    }
+    // Private, or writable but not readable by others: no warning.
+    for ([_]linux.mode_t{ 0o600, 0o620, 0o400 }) |mode| {
+        try testing.expectEqual(@as(usize, 0), linux.chmod(path, mode));
+        var warning: ?[]const u8 = null;
+        _ = try loadConfig(arena, io, &env, path, &warning);
+        try testing.expect(warning == null);
+    }
+
+    // No key in the file: nothing to warn about, whoever can read it. (The
+    // file is made writable first: 0o400 stops a user who is not root.)
+    try testing.expectEqual(@as(usize, 0), linux.chmod(path, 0o600));
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "model = m3\n" });
+    try testing.expectEqual(@as(usize, 0), linux.chmod(path, 0o644));
+    var warning: ?[]const u8 = null;
+    var config = try loadConfig(arena, io, &env, path, &warning);
+    try testing.expect(warning == null and config.api_key == null);
+
+    // The environment wins over the file.
+    try env.put("GROQ_API_KEY", "from_env");
+    config = try loadConfig(arena, io, &env, path, &warning);
+    try testing.expectEqualStrings("from_env", config.api_key.?);
+    try testing.expectEqualStrings("m3", config.model);
+
+    // A missing file means the defaults.
+    const missing = try std.fmt.allocPrint(arena, "{s}.missing", .{path});
+    config = try loadConfig(arena, io, &env, missing, &warning);
+    try testing.expectEqualStrings("qwen/qwen3.8-27b", config.model);
+}
+
+test "currentDir writes the home directory as ~" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [4096]u8 = undefined;
+    const rc = linux.getcwd(&buf, buf.len);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const cwd = std.mem.sliceTo(buf[0..rc], 0);
+    const parent = std.fs.path.dirname(cwd).?;
+    const base = std.fs.path.basename(cwd);
+
+    var env: std.process.Environ.Map = .init(arena);
+    try testing.expectEqualStrings(cwd, (try currentDir(arena, &env)).?);
+    try env.put("HOME", cwd);
+    try testing.expectEqualStrings("~", (try currentDir(arena, &env)).?);
+    try env.put("HOME", try std.fmt.allocPrint(arena, "{s}/", .{parent}));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "~/{s}", .{base}), (try currentDir(arena, &env)).?);
+    // A home that is only a prefix of a directory name is not the home.
+    try env.put("HOME", cwd[0 .. cwd.len - 1]);
+    try testing.expectEqualStrings(cwd, (try currentDir(arena, &env)).?);
 }

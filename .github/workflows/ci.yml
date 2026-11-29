@@ -42,3 +42,73 @@ jobs:
 
       - name: End-to-end tests
         run: python test/e2e.py
+
+  # The shell integration supports bash 4.0 and newer, with some features
+  # from 4.4 and 5.1. The `test` job above uses the runner's bash. This job
+  # builds the other versions from source and runs the end-to-end tests with
+  # each. Tests for a feature a version lacks are skipped.
+  bash-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "4.3.30"
+            sha256: 317881019bbf2262fb814b7dd8e40632d13c3608d2f237800a8828fbb8a640dd
+          - version: "4.4.18"
+            sha256: 604d9eec5e4ed5fd2180ee44dd756ddca92e0b6aa4217bbab2b6227380317f23
+          - version: "5.0"
+            sha256: b4a80f2ac66170b2913efbfb9f2594f1f76c7b1afd11f799e22035d63077fb4d
+          - version: "5.1.16"
+            sha256: 5bac17218d3911834520dad13cd1f85ab944e1c09ae1aba55906be1f8192f558
+          - version: "5.3"
+            sha256: 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba
+    name: bash ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig and pyte
+        run: pip install ziglang==0.17.1 pyte==0.8.2
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - uses: actions/cache@v4
+        id: bash-cache
+        with:
+          path: ~/bash-${{ matrix.version }}
+          key: bash-${{ matrix.version }}-${{ matrix.sha256 }}-${{ runner.os }}
+
+      # The checksums are of the release tarballs, whose GNU signatures were
+      # checked when they were added here.
+      - name: Build bash ${{ matrix.version }}
+        if: steps.bash-cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ matrix.version }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          curl -sSfL -o bash.tar.gz "https://ftpmirror.gnu.org/bash/bash-$VERSION.tar.gz"
+          echo "$SHA256  bash.tar.gz" | sha256sum -c -
+          tar xzf bash.tar.gz
+          cd "bash-$VERSION"
+          ./configure --prefix="$HOME/bash-$VERSION" --without-bash-malloc > /dev/null
+          make -j"$(nproc)" > /dev/null
+          make install > /dev/null
+
+      - name: Build sual
+        run: python -m ziglang build
+
+      - name: End-to-end tests
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          export SUAL_TEST_BASH="$HOME/bash-$VERSION/bin/bash"
+          "$SUAL_TEST_BASH" --version | head -n 1
+          python test/e2e.py
