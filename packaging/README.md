@@ -102,9 +102,13 @@ again by hand. That is also why it has no expiry date: users' copies of the
 key are files that do not update, so an expiry would stop their updates.
 
 The public key goes on the site as `sual.asc` and `sual.gpg` at every
-release, and its fingerprint on the site's front page. Put the fingerprint
-in the main README's Install section too, so users can check the site
-against a second place.
+release, and its fingerprint on the site's front page. The main README's
+Install section gives the fingerprint too, so users can check the site
+against a second place. The key is:
+
+```
+FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
+```
 
 ### 3. GitHub Pages
 

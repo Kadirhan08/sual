@@ -114,15 +114,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pacman-package-manager libarchive-tools createrepo-c rpm apt-utils
 
+      # Users trust this key, so the job stops if the secret holds another.
       - name: Import the signing key
         env:
           REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}
+          EXPECTED_KEY: FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
         run: |
           if [ -z "$REPO_SIGNING_KEY" ]; then
             echo "the release environment has no REPO_SIGNING_KEY secret; see packaging/README.md" >&2
             exit 1
           fi
           printf '%s\n' "$REPO_SIGNING_KEY" | gpg --batch --import
+          keys=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10 }')
+          if [ "$keys" != "$EXPECTED_KEY" ]; then
+            echo "REPO_SIGNING_KEY holds key(s) $keys, not $EXPECTED_KEY" >&2
+            exit 1
+          fi
 
       # The site's address is the repository's Pages address, unless the
       # PAGES_URL variable sets another, such as a custom domain.

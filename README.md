@@ -50,14 +50,22 @@ Linux and bash only. The model is Qwen 3.8 27B on Groq.
 
 sual has package repositories for Arch Linux, CachyOS, Fedora, Raspberry
 Pi OS, Debian and Ubuntu, on `x86_64` and `aarch64`. The steps for each are
-at **<https://kadirhan08.github.io/sual/>**. In short:
+at **<https://kadirhan08.github.io/sual/>**. Every package and repository
+index is signed with this key:
+
+```
+FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
+```
+
+pacman shows this fingerprint when you trust the key, and dnf when you
+install for the first time. Check that it matches. In short:
 
 **Arch Linux, CachyOS, Arch Linux ARM.** Trust the signing key, add the
 repository to `/etc/pacman.conf`, and install:
 
 ```bash
 curl -fsSL https://kadirhan08.github.io/sual/sual.asc | sudo pacman-key --add -
-sudo pacman-key --lsign-key <fingerprint from the page above>
+sudo pacman-key --lsign-key FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
 ```
 
 ```
