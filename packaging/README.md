@@ -1,82 +1,97 @@
 # Packaging
 
-| Directory | What it builds | For |
+sual is served from its own package repositories on GitHub Pages, at
+<https://kadirhan08.github.io/sual/>:
+
+| Repository | For | Address |
 | --- | --- | --- |
-| `nfpm.yaml` | `.deb`, `.rpm` and pacman packages of the release binaries | Every release, by the release workflow |
-| `aur/sual/` | The AUR package `sual`, built from source | Arch Linux, CachyOS, Arch Linux ARM |
-| `aur/sual-bin/` | The AUR package `sual-bin`, the release binary | Arch Linux, CachyOS, Arch Linux ARM |
-| `fedora/` | An RPM built from source, for COPR | Fedora x86_64 and aarch64 |
+| pacman | Arch Linux, CachyOS, Arch Linux ARM | `arch/$arch` |
+| dnf | Fedora x86_64 and aarch64 | `fedora` |
+| apt | Raspberry Pi OS (64-bit), Debian, Ubuntu | `deb`, suite `stable` |
 
-All of them install `/usr/bin/sual` and `/usr/share/doc/sual/README.md`,
-and nothing else. The binary is static, so the packages depend on nothing
-but bash. None of them change `~/.bashrc`; the user adds the `eval` line.
+The site's front page says how to add each one.
 
-The from-source packages need Zig 0.17. Distributions' own `zig` packages
-may be older or newer, and Zig changes between versions. So both use the
-official Zig 0.17.1 release as one of their sources. The Fedora source
-package carries Zig for both architectures, so it is about 110 MB.
+| File | What it does |
+| --- | --- |
+| `nfpm.yaml` | Makes the `.deb`, `.rpm` and pacman packages of the static binaries. |
+| `repo/build.sh` | Signs the packages and builds the three repositories. |
+| `repo/index.html` | The site's front page. |
+
+The packages install `/usr/bin/sual` and `/usr/share/doc/sual/README.md`,
+and nothing else. The binary is static, so they depend on nothing but bash.
+None of them change `~/.bashrc`; the user adds the `eval` line.
+
+## How a release reaches the repositories
+
+Pushing a tag runs `.github/workflows/release.yml`:
+
+1. `build` tests, builds the binaries and makes the packages.
+2. `repo` signs the packages with the repository key and builds the site.
+3. `publish` makes the GitHub release, with the signed packages.
+4. `deploy` puts the site on GitHub Pages.
+
+The site holds only the newest version. Each deploy replaces it.
+
+## Setting up, once
+
+### The signing key
+
+Every package and repository index is signed with one OpenPGP key. pacman
+and apt refuse unsigned repositories, and dnf checks each package. Users
+trust the key once, when they add the repository.
+
+Make the key on your own computer, not in CI. It has no passphrase, because
+CI signs without a person there; the GitHub secret is what protects it.
+
+```bash
+export GNUPGHOME=$(mktemp -d)
+gpg --batch --passphrase '' --quick-gen-key "sual packages" rsa4096 sign never
+gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }'
+```
+
+The last line prints the key's fingerprint. Then store the secret key in
+the repository's secrets, and keep a copy somewhere safe and offline:
+
+```bash
+gpg --armor --export-secret-keys | gh secret set REPO_SIGNING_KEY -R Kadirhan08/sual
+gpg --armor --export-secret-keys > sual-signing-key.asc   # the backup
+rm -rf "$GNUPGHOME"
+```
+
+Without the secret, the `repo` job stops and nothing is released. The
+public key is put on the site as `sual.asc` and `sual.gpg` at every release.
+
+Keep the same key for good. If it changes, every user has to trust the new
+one by hand before they get updates. If it leaks, make a new one, replace
+the secret, and tell users to remove the old one.
+
+### GitHub Pages
+
+1. In the repository's **Settings → Pages**, set **Source** to
+   **GitHub Actions**.
+2. In **Settings → Environments → github-pages**, under
+   **Deployment branches and tags**, add a tag rule `v*`. Pages allows only
+   the default branch at first, and releases deploy from tags.
+
+To serve the site on a custom domain, set it in **Settings → Pages** and
+put its address, such as `https://pkg.example.com`, in a repository
+variable named `PAGES_URL`. The repository files then point there.
 
 ## Making a release
 
-1. Set the new version in `build.zig.zon`, in `pkgver` in both
-   `PKGBUILD`s, and in `Version` in `fedora/sual.spec`. Reset `pkgrel` and
-   `Release` to 1, and add a `%changelog` entry. The release workflow stops
-   if a version does not match the tag.
-2. Commit, tag and push, as the main README says. The workflow publishes the
-   tarballs, the six packages and `SHA256SUMS`.
-3. Update the AUR and COPR, as below.
+Set the new version in `build.zig.zon`, commit, tag and push, as the main
+README says. Check the run on the Actions page. When `deploy` is done,
+`pacman -Syu`, `dnf upgrade` and `apt upgrade` bring the new version.
 
-## AUR
+## Trying it locally
 
-An AUR package is a git repository on `aur.archlinux.org` with a `PKGBUILD`
-and a `.SRCINFO`. You need an AUR account with your SSH key added. For each
-of `sual` and `sual-bin`, the first time:
+`repo/build.sh` needs gpg, `repo-add` (pacman), `bsdtar`, `rpmsign`,
+`createrepo_c` and `apt-ftparchive`. On Ubuntu they come from
+`pacman-package-manager libarchive-tools createrepo-c rpm apt-utils`.
+With a test key as the only secret key in `GNUPGHOME`, and the release
+files in `dist/`:
 
 ```bash
-git clone ssh://aur@aur.archlinux.org/sual.git aur-sual
+SITE_URL=http://127.0.0.1:8000 packaging/repo/build.sh dist site
+python3 -m http.server -d site 8000
 ```
-
-Then at each release, on an Arch-based system with `pacman-contrib`:
-
-```bash
-cp packaging/aur/sual/PKGBUILD aur-sual/
-cd aur-sual
-updpkgsums                      # fills in the checksums of the new release
-makepkg -f                      # builds, and runs the unit tests
-makepkg --printsrcinfo > .SRCINFO
-git add PKGBUILD .SRCINFO && git commit -m "Update to 0.2.0" && git push
-```
-
-Copy the checksums `updpkgsums` wrote back into `packaging/aur/`, so the
-repository holds what the AUR holds.
-
-Users then install with an AUR helper, `paru -S sual` or `yay -S sual`.
-CachyOS ships `paru`. Arch Linux ARM on a Raspberry Pi 5 uses the same
-packages, as both list `aarch64`.
-
-## COPR
-
-COPR builds RPMs for Fedora and hosts them as a dnf repository.
-
-1. Sign in at <https://copr.fedorainfracloud.org> and create a project
-   named `sual`. Select the Fedora chroots for `x86_64` and `aarch64`.
-2. Install `copr-cli` and save its API token in `~/.config/copr`, as the
-   COPR site's API page shows.
-3. At each release, on Fedora, build the source package and send it:
-
-```bash
-sudo dnf install rpmdevtools copr-cli
-spectool -g -C ~/rpmbuild/SOURCES packaging/fedora/sual.spec
-rpmbuild -bs packaging/fedora/sual.spec
-copr-cli build sual ~/rpmbuild/SRPMS/sual-0.2.0-1.*.src.rpm
-```
-
-COPR builds it once for each chroot, offline, and runs the unit tests in
-`%check`. Users then install with:
-
-```bash
-sudo dnf copr enable <your-fas-name>/sual
-sudo dnf install sual
-```
-
-To try the spec without COPR: `rpmbuild -ba packaging/fedora/sual.spec`.

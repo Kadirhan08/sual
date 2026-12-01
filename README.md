@@ -48,53 +48,54 @@ Linux and bash only. The model is Qwen 3.8 27B on Groq.
 
 ## Install
 
-Each [release](https://github.com/Kadirhan08/sual/releases) has packages
-and static binaries for `x86_64` and `aarch64` Linux.
+sual has package repositories for Arch Linux, CachyOS, Fedora, Raspberry
+Pi OS, Debian and Ubuntu, on `x86_64` and `aarch64`. The steps for each are
+at **<https://kadirhan08.github.io/sual/>**. In short:
 
-**Arch Linux, CachyOS, Arch Linux ARM.** From the AUR, built from source
-or as the release binary:
+**Arch Linux, CachyOS, Arch Linux ARM.** Trust the signing key, add the
+repository to `/etc/pacman.conf`, and install:
 
 ```bash
-paru -S sual        # or: paru -S sual-bin
+curl -fsSL https://kadirhan08.github.io/sual/sual.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key <fingerprint from the page above>
 ```
 
-Or install the package from a release:
-
-```bash
-sudo pacman -U sual-0.1.0-1-x86_64.pkg.tar.zst
+```
+[sual]
+Server = https://kadirhan08.github.io/sual/arch/$arch
 ```
 
-**Fedora**, x86_64 and aarch64. From COPR:
+```bash
+sudo pacman -Sy sual
+```
+
+**Fedora**, x86_64 and aarch64:
 
 ```bash
-sudo dnf copr enable kadirhan08/sual
+sudo curl -fsSL -o /etc/yum.repos.d/sual.repo https://kadirhan08.github.io/sual/sual.repo
 sudo dnf install sual
 ```
 
-Or install the package from a release:
+**Raspberry Pi 5** with the 64-bit Raspberry Pi OS, and Debian and Ubuntu:
 
 ```bash
-sudo dnf install ./sual-0.1.0-1.x86_64.rpm
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL -o /etc/apt/keyrings/sual.gpg https://kadirhan08.github.io/sual/sual.gpg
+sudo curl -fsSL -o /etc/apt/sources.list.d/sual.list https://kadirhan08.github.io/sual/sual.list
+sudo apt update && sudo apt install sual
 ```
 
-**Raspberry Pi 5**, with the 64-bit Raspberry Pi OS, or Debian and Ubuntu on
-other machines:
+The 32-bit Raspberry Pi OS is not supported. On Arch Linux ARM or Fedora, a
+Pi 5 uses the `aarch64` packages.
 
-```bash
-sudo apt install ./sual_0.1.0-1_arm64.deb
-```
-
-Use `amd64` in place of `arm64` on x86_64. The 32-bit Raspberry Pi OS is not
-supported. On Arch Linux ARM or Fedora, a Pi 5 uses the `aarch64` packages
-above.
-
-**Anything else.** Unpack the `.tar.gz` for your architecture and put `sual`
-on your `PATH`, for example in `~/.local/bin`. The binary is static, so it
-runs on any Linux.
+**Anything else.** Each [release](https://github.com/Kadirhan08/sual/releases)
+has static binaries for `x86_64` and `aarch64` Linux, and the same packages.
+Unpack the `.tar.gz` for your architecture and put `sual` on your `PATH`,
+for example in `~/.local/bin`. The binary is static, so it runs on any Linux.
 
 The packages install `/usr/bin/sual` and nothing outside it but the README.
 They do not change `~/.bashrc`; add the line below yourself.
-`packaging/README.md` says how the packages are made.
+`packaging/README.md` says how the packages and repositories are made.
 
 To build it yourself, you need Zig 0.17:
 
@@ -440,6 +441,7 @@ git push origin v0.2.0
 
 The release workflow runs the tests, builds static binaries for `x86_64`
 and `aarch64` Linux, makes `.deb`, `.rpm` and pacman packages of them, and
-publishes it all on a GitHub release with SHA-256 sums. It stops if the tag
-does not match the version, or if a file in `packaging/` holds another
-version. Update the AUR and COPR after it, as `packaging/README.md` says.
+publishes it all on a GitHub release with SHA-256 sums. Then it signs the
+packages and updates the package repositories on GitHub Pages. It stops if
+the tag does not match the version. The signing key and Pages need setting
+up once, as `packaging/README.md` says.

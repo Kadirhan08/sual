@@ -1,8 +1,11 @@
 name: Release
 
 # Push a tag such as v0.2.0 to build static binaries and .deb, .rpm and
-# pacman packages, and publish a GitHub release with them. The tag must match
-# `.version` in build.zig.zon and the version in the packaging files.
+# pacman packages, publish a GitHub release with them, and update the package
+# repositories on GitHub Pages. The tag must match `.version` in build.zig.zon.
+#
+# Signing needs the REPO_SIGNING_KEY secret, and deploying needs Pages set
+# to deploy from GitHub Actions. packaging/README.md says how to set up both.
 
 on:
   push:
@@ -31,23 +34,11 @@ jobs:
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
 
-      # The AUR and Fedora package files carry the version too, so a release
-      # cannot leave them behind.
       - name: Check the tag against the version
         run: |
           version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME does not match version $version in build.zig.zon" >&2
-            exit 1
-          fi
-          for file in packaging/aur/sual/PKGBUILD packaging/aur/sual-bin/PKGBUILD; do
-            if [ "$(sed -n 's/^pkgver=//p' "$file")" != "$version" ]; then
-              echo "pkgver in $file does not match version $version" >&2
-              exit 1
-            fi
-          done
-          if [ "$(sed -n 's/^Version: *//p' packaging/fedora/sual.spec)" != "$version" ]; then
-            echo "Version in packaging/fedora/sual.spec does not match version $version" >&2
             exit 1
           fi
 
@@ -93,9 +84,63 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Signs the packages and builds the repositories. This is the only job that
+  # sees the signing key. It runs one script from the repository, and the
+  # tools it installs.
+  repo:
+    needs: build
+    # The tools' versions are those of this release of Ubuntu.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Install the repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pacman-package-manager libarchive-tools createrepo-c rpm apt-utils
+
+      - name: Import the signing key
+        env:
+          REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}
+        run: |
+          if [ -z "$REPO_SIGNING_KEY" ]; then
+            echo "the REPO_SIGNING_KEY secret is not set; see packaging/README.md" >&2
+            exit 1
+          fi
+          printf '%s\n' "$REPO_SIGNING_KEY" | gpg --batch --import
+
+      # The site's address is the repository's Pages address, unless the
+      # PAGES_URL variable sets another, such as a custom domain.
+      - name: Sign and build the repositories
+        env:
+          PAGES_URL: ${{ vars.PAGES_URL }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          export SITE_URL=${PAGES_URL:-https://$owner.github.io/${GITHUB_REPOSITORY#*/}}
+          packaging/repo/build.sh dist site
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-signed
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/
+
   # Only this job can write to the repository. It runs no code from it.
   publish:
-    needs: build
+    needs: repo
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -103,7 +148,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          name: dist-signed
           path: dist
 
       - name: Publish
@@ -111,3 +156,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "sual $GITHUB_REF_NAME" --generate-notes
+
+  # The repositories go live after the release, so their packages are never
+  # newer than the release page.
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

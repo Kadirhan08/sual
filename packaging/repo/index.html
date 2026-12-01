@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sual packages</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --fg: #1d1d1b; --muted: #6b6b66; --line: #e3e3de;
+    --code-bg: #f1f1ed; --accent: #2f6f4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --fg: #e8e8e4; --muted: #9a9a94; --line: #2c2c2a;
+      --code-bg: #1f1f1d; --accent: #7cc49d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 46rem; margin: 0 auto; padding: 3rem 1rem 4rem; }
+  h1 { font-size: 1.9rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
+  h2 { font-size: 1.15rem; margin: 2.5rem 0 .5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+  p { margin: .5rem 0; }
+  .lede { color: var(--muted); margin-bottom: 1.5rem; }
+  a { color: var(--accent); }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px;
+    padding: .8rem 1rem; overflow-x: auto; font-size: .875rem; line-height: 1.5;
+  }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  p code, li code { background: var(--code-bg); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+  .key { word-break: break-all; }
+  footer { margin-top: 3rem; color: var(--muted); font-size: .875rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>sual packages</h1>
+  <p class="lede">Version @VERSION@, for x86_64 and aarch64 Linux.
+    <a href="https://github.com/Kadirhan08/sual">sual</a> is quick LLM help for terminal work, inside the terminal.</p>
+
+  <p>Every package and repository index here is signed with this key:</p>
+  <pre class="key"><code>@KEY@</code></pre>
+
+  <h2>Arch Linux, CachyOS, Arch Linux ARM</h2>
+  <p>Trust the key:</p>
+  <pre><code>curl -fsSL @URL@/sual.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key @KEY@</code></pre>
+  <p>Add the repository to the end of <code>/etc/pacman.conf</code>, then install:</p>
+  <pre><code>[sual]
+Server = @URL@/arch/$arch</code></pre>
+  <pre><code>sudo pacman -Sy sual</code></pre>
+
+  <h2>Fedora</h2>
+  <pre><code>sudo curl -fsSL -o /etc/yum.repos.d/sual.repo @URL@/sual.repo
+sudo dnf install sual</code></pre>
+  <p>dnf asks you to accept the key the first time. Check that it is the one above.</p>
+
+  <h2>Raspberry Pi OS, Debian, Ubuntu</h2>
+  <p>For the 64-bit Raspberry Pi OS on a Raspberry Pi 5, and for Debian and Ubuntu on amd64 and arm64.</p>
+  <pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL -o /etc/apt/keyrings/sual.gpg @URL@/sual.gpg
+sudo curl -fsSL -o /etc/apt/sources.list.d/sual.list @URL@/sual.list
+sudo apt update
+sudo apt install sual</code></pre>
+
+  <h2>Then</h2>
+  <p>Add this line to <code>~/.bashrc</code> and open a new shell:</p>
+  <pre><code>eval "$(sual init bash)"</code></pre>
+  <p>Updates come with the rest of your system: <code>pacman -Syu</code>, <code>dnf upgrade</code>, <code>apt upgrade</code>.</p>
+
+  <footer>Static binaries and the same packages are on the
+    <a href="https://github.com/Kadirhan08/sual/releases">releases page</a>.</footer>
+</main>
+</body>
+</html>
