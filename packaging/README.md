@@ -144,9 +144,10 @@ deployments**, tick `release` and approve. When `deploy` is done,
 
 ## Trying it locally
 
-`repo/build.sh` needs gpg, `repo-add` (pacman), `bsdtar`, `rpmsign`,
-`createrepo_c` and `apt-ftparchive`. On Ubuntu they come from
-`pacman-package-manager libarchive-tools createrepo-c rpm apt-utils`.
+`repo/build.sh` needs gpg, `repo-add` (pacman, with makepkg's helper
+scripts), `bsdtar`, `rpmsign`, `createrepo_c` and `apt-ftparchive`. On
+Ubuntu they come from
+`gpg gpg-agent pacman-package-manager makepkg libarchive-tools createrepo-c rpm apt-utils`.
 With a test key as the only secret key in `GNUPGHOME`, and the release
 files in `dist/`:
 

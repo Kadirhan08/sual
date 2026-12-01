@@ -11,7 +11,8 @@
 #
 # The signing key must be the only secret key in gpg's keyring. SITE_URL is
 # the address the site is served at. Needs gpg, repo-add (pacman), rpmsign,
-# createrepo_c and apt-ftparchive.
+# createrepo_c and apt-ftparchive, and repo-add needs bsdtar and makepkg's
+# helper scripts.
 
 set -euo pipefail
 
@@ -33,7 +34,9 @@ site=$(realpath "$site")
 
 # Sign the packages, so the release files are the same as those in the
 # repositories.
-rpmsign --addsign --define "_gpg_name $key" "$dist"/*.rpm > /dev/null
+# rpm runs gpg2 by default, which not every system has; use the same gpg.
+rpmsign --addsign --define "_gpg_name $key" --define "__gpg $(command -v gpg)" \
+  "$dist"/*.rpm > /dev/null
 for pkg in "$dist"/*.pkg.tar.zst; do
   sign --detach-sign --output "$pkg.sig" "$pkg"
 done
