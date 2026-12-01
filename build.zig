@@ -22,6 +22,9 @@ pub fn build(b: *std.Build) void {
     // info they do not read.
     const use_llvm = b.option(bool, "llvm", "Build with the LLVM backend, for coverage tools");
 
+    // Packages ship a stripped binary. Debug info makes it about four times larger.
+    const strip = b.option(bool, "strip", "Leave out debug info");
+
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
 
@@ -29,6 +32,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
     });
     root_module.addOptions("build_options", options);
 

@@ -1,7 +1,15 @@
 name: Release
 
-# Push a tag such as v0.2.0 to build static binaries and publish a GitHub
-# release with them. The tag must match `.version` in build.zig.zon.
+# Push a tag such as v0.2.0 to build static binaries and .deb, .rpm and
+# pacman packages, publish a GitHub release with them, and update the package
+# repositories on GitHub Pages. The tag must match `.version` in build.zig.zon.
+#
+# Signing needs the REPO_SIGNING_KEY secret of the `release` environment,
+# which waits for a maintainer to approve each run. Deploying needs Pages set
+# to deploy from GitHub Actions. packaging/README.md says how to set these up.
+#
+# Actions are pinned to commits, as tags can be moved. The comment after each
+# names the release the commit belongs to.
 
 on:
   push:
@@ -15,12 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The tests and the build do not need the token afterwards.
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -45,37 +53,115 @@ jobs:
           python -m ziglang build
           python test/e2e.py
 
+      # nFPM turns the binaries into .deb, .rpm and pacman packages. go install
+      # checks the module against Go's checksum database.
+      - name: Install nFPM
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.0
+
       # sual does not link libc, so the binaries are static and run on any
-      # Linux of the same architecture.
+      # Linux of the same architecture. An explicit target builds for the
+      # baseline CPU, not the runner's.
       - name: Build
         run: |
-          mkdir -p dist
+          mkdir -p dist staging
+          version=${GITHUB_REF_NAME#v}
           for arch in x86_64 aarch64; do
-            python -m ziglang build -Dtarget=$arch-linux -Doptimize=safe --prefix "out-$arch"
+            python -m ziglang build -Dtarget=$arch-linux -Doptimize=safe -Dstrip --prefix "out-$arch"
             name="sual-$GITHUB_REF_NAME-$arch-linux"
             mkdir "$name"
-            cp "out-$arch/bin/sual" README.md "$name/"
+            cp "out-$arch/bin/sual" README.md LICENSE "$name/"
             tar -czf "dist/$name.tar.gz" "$name"
-          done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
-      - uses: actions/upload-artifact@v4
+            cp "out-$arch/bin/sual" staging/sual
+            case $arch in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; esac
+            for format in deb rpm archlinux; do
+              VERSION=$version ARCH=$goarch "$(go env GOPATH)/bin/nfpm" package \
+                -f packaging/nfpm.yaml -p $format -t dist/
+            done
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
 
+  # Signs the packages and builds the repositories. This is the only job that
+  # sees the signing key. It runs one script from the repository, and the
+  # tools it installs. The key is a secret of the `release` environment, so
+  # the job waits until a maintainer approves it.
+  repo:
+    needs: build
+    # The tools' versions are those of this release of Ubuntu.
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Install the repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pacman-package-manager libarchive-tools createrepo-c rpm apt-utils
+
+      # Users trust this key, so the job stops if the secret holds another.
+      - name: Import the signing key
+        env:
+          REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}
+          EXPECTED_KEY: FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
+        run: |
+          if [ -z "$REPO_SIGNING_KEY" ]; then
+            echo "the release environment has no REPO_SIGNING_KEY secret; see packaging/README.md" >&2
+            exit 1
+          fi
+          printf '%s\n' "$REPO_SIGNING_KEY" | gpg --batch --import
+          keys=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10 }')
+          if [ "$keys" != "$EXPECTED_KEY" ]; then
+            echo "REPO_SIGNING_KEY holds key(s) $keys, not $EXPECTED_KEY" >&2
+            exit 1
+          fi
+
+      # The site's address is the repository's Pages address, unless the
+      # PAGES_URL variable sets another, such as a custom domain.
+      - name: Sign and build the repositories
+        env:
+          PAGES_URL: ${{ vars.PAGES_URL }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          export SITE_URL=${PAGES_URL:-https://$owner.github.io/${GITHUB_REPOSITORY#*/}}
+          packaging/repo/build.sh dist site
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-signed
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
+
   # Only this job can write to the repository. It runs no code from it.
   publish:
-    needs: build
+    needs: repo
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-signed
           path: dist
 
       - name: Publish
@@ -83,3 +169,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "sual $GITHUB_REF_NAME" --generate-notes
+
+  # The repositories go live after the release, so their packages are never
+  # newer than the release page.
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

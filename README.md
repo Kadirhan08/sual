@@ -48,9 +48,63 @@ Linux and bash only. The model is Qwen 3.8 27B on Groq.
 
 ## Install
 
-Each [release](https://github.com/Kadirhan08/sual/releases) has static
-binaries for `x86_64` and `aarch64` Linux. Unpack one and put `sual` on
-your `PATH`, for example in `~/.local/bin`.
+sual has package repositories for Arch Linux, CachyOS, Fedora, Raspberry
+Pi OS, Debian and Ubuntu, on `x86_64` and `aarch64`. The steps for each are
+at **<https://kadirhan08.github.io/sual/>**. Every package and repository
+index is signed with this key:
+
+```
+FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
+```
+
+pacman shows this fingerprint when you trust the key, and dnf when you
+install for the first time. Check that it matches. In short:
+
+**Arch Linux, CachyOS, Arch Linux ARM.** Trust the signing key, add the
+repository to `/etc/pacman.conf`, and install:
+
+```bash
+curl -fsSL https://kadirhan08.github.io/sual/sual.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key FA55C2E200D26D37F4CBFA7BA45A8FA9B51F6399
+```
+
+```
+[sual]
+Server = https://kadirhan08.github.io/sual/arch/$arch
+```
+
+```bash
+sudo pacman -Sy sual
+```
+
+**Fedora**, x86_64 and aarch64:
+
+```bash
+sudo curl -fsSL -o /etc/yum.repos.d/sual.repo https://kadirhan08.github.io/sual/sual.repo
+sudo dnf install sual
+```
+
+**Raspberry Pi 5** with the 64-bit Raspberry Pi OS, and Debian and Ubuntu:
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL -o /etc/apt/keyrings/sual.gpg https://kadirhan08.github.io/sual/sual.gpg
+sudo curl -fsSL -o /etc/apt/sources.list.d/sual.list https://kadirhan08.github.io/sual/sual.list
+sudo apt update && sudo apt install sual
+```
+
+The 32-bit Raspberry Pi OS is not supported. On Arch Linux ARM or Fedora, a
+Pi 5 uses the `aarch64` packages.
+
+**Anything else.** Each [release](https://github.com/Kadirhan08/sual/releases)
+has static binaries for `x86_64` and `aarch64` Linux, and the same packages.
+Unpack the `.tar.gz` for your architecture and put `sual` on your `PATH`,
+for example in `~/.local/bin`. The binary is static, so it runs on any Linux.
+
+The packages install `/usr/bin/sual`, and besides it only the README and
+the license.
+They do not change `~/.bashrc`; add the line below yourself.
+`packaging/README.md` says how the packages and repositories are made.
 
 To build it yourself, you need Zig 0.17:
 
@@ -64,7 +118,8 @@ install -m 755 zig-out/bin/sual ~/.local/bin/sual
 
 The build is optimized with runtime safety checks on (`safe`) by default.
 Pass `-Doptimize=debug` for a development build, or `-Doptimize=fast` or
-`-Doptimize=small` for the other modes.
+`-Doptimize=small` for the other modes. `-Dstrip` leaves out debug info, as
+the release builds do.
 
 Add this line to `~/.bashrc`:
 
@@ -394,5 +449,12 @@ git push origin v0.2.0
 ```
 
 The release workflow runs the tests, builds static binaries for `x86_64`
-and `aarch64` Linux, and publishes them on a GitHub release with their
-SHA-256 sums. It stops if the tag does not match the version.
+and `aarch64` Linux, makes `.deb`, `.rpm` and pacman packages of them, and
+publishes it all on a GitHub release with SHA-256 sums. Then it signs the
+packages and updates the package repositories on GitHub Pages. It stops if
+the tag does not match the version. The signing key and Pages need setting
+up once, as `packaging/README.md` says.
+
+## License
+
+sual is under the [MIT License](LICENSE). Copyright (c) 2026 Kadirhan Özdemir.

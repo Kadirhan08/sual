@@ -1,0 +1,57 @@
+# Builds .deb, .rpm and .pkg.tar.zst packages from a binary that is already
+# built. Run it from the top of the repository, with the binary for one
+# architecture copied to staging/sual. The release workflow does this for each
+# architecture:
+#
+#   VERSION=0.2.0 ARCH=arm64 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+#
+# ARCH uses Go's names, amd64 or arm64. nFPM turns them into each format's
+# own names: x86_64 and aarch64 for rpm and pacman, amd64 and arm64 for deb.
+# The binary is static, so the packages need nothing else installed.
+
+name: sual
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: utils
+priority: optional
+maintainer: Kadirhan Özdemir <Kadirhan08@users.noreply.github.com>
+description: Quick LLM help for terminal work, inside the terminal
+vendor: Kadirhan Özdemir
+homepage: https://github.com/Kadirhan08/sual
+license: MIT
+
+recommends:
+  - bash
+
+contents:
+  - src: staging/sual
+    dst: /usr/bin/sual
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/sual/README.md
+    file_info:
+      mode: 0644
+  # Arch and Fedora keep license texts here.
+  - src: LICENSE
+    dst: /usr/share/licenses/sual/LICENSE
+    type: license
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/sual/LICENSE
+    file_info:
+      mode: 0644
+    packager: archlinux
+  # Debian keeps it as the package's copyright file.
+  - src: LICENSE
+    dst: /usr/share/doc/sual/copyright
+    file_info:
+      mode: 0644
+    packager: deb
+
+archlinux:
+  packager: Kadirhan Özdemir <Kadirhan08@users.noreply.github.com>
