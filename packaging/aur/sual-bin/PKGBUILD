@@ -1,0 +1,28 @@
+# Maintainer: Kadirhan08 <Kadirhan08@users.noreply.github.com>
+#
+# Installs the static binary from the GitHub release. For Arch Linux, CachyOS
+# and other Arch-based distributions (x86_64), and Arch Linux ARM (aarch64,
+# such as a Raspberry Pi 5). The `sual` package builds the same from source.
+
+pkgname=sual-bin
+_pkgname=sual
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Quick LLM help for terminal work, inside the terminal (static binary)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Kadirhan08/sual'
+license=('LicenseRef-TODO')
+depends=('bash')
+provides=("$_pkgname=$pkgver")
+conflicts=("$_pkgname")
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/v$pkgver/$_pkgname-v$pkgver-x86_64-linux.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/$_pkgname-v$pkgver-aarch64-linux.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cd "$_pkgname-v$pkgver-$CARCH-linux"
+  install -Dm755 sual "$pkgdir/usr/bin/sual"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$_pkgname/README.md"
+}

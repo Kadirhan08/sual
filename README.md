@@ -48,9 +48,53 @@ Linux and bash only. The model is Qwen 3.8 27B on Groq.
 
 ## Install
 
-Each [release](https://github.com/Kadirhan08/sual/releases) has static
-binaries for `x86_64` and `aarch64` Linux. Unpack one and put `sual` on
-your `PATH`, for example in `~/.local/bin`.
+Each [release](https://github.com/Kadirhan08/sual/releases) has packages
+and static binaries for `x86_64` and `aarch64` Linux.
+
+**Arch Linux, CachyOS, Arch Linux ARM.** From the AUR, built from source
+or as the release binary:
+
+```bash
+paru -S sual        # or: paru -S sual-bin
+```
+
+Or install the package from a release:
+
+```bash
+sudo pacman -U sual-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+**Fedora**, x86_64 and aarch64. From COPR:
+
+```bash
+sudo dnf copr enable kadirhan08/sual
+sudo dnf install sual
+```
+
+Or install the package from a release:
+
+```bash
+sudo dnf install ./sual-0.1.0-1.x86_64.rpm
+```
+
+**Raspberry Pi 5**, with the 64-bit Raspberry Pi OS, or Debian and Ubuntu on
+other machines:
+
+```bash
+sudo apt install ./sual_0.1.0-1_arm64.deb
+```
+
+Use `amd64` in place of `arm64` on x86_64. The 32-bit Raspberry Pi OS is not
+supported. On Arch Linux ARM or Fedora, a Pi 5 uses the `aarch64` packages
+above.
+
+**Anything else.** Unpack the `.tar.gz` for your architecture and put `sual`
+on your `PATH`, for example in `~/.local/bin`. The binary is static, so it
+runs on any Linux.
+
+The packages install `/usr/bin/sual` and nothing outside it but the README.
+They do not change `~/.bashrc`; add the line below yourself.
+`packaging/README.md` says how the packages are made.
 
 To build it yourself, you need Zig 0.17:
 
@@ -64,7 +108,8 @@ install -m 755 zig-out/bin/sual ~/.local/bin/sual
 
 The build is optimized with runtime safety checks on (`safe`) by default.
 Pass `-Doptimize=debug` for a development build, or `-Doptimize=fast` or
-`-Doptimize=small` for the other modes.
+`-Doptimize=small` for the other modes. `-Dstrip` leaves out debug info, as
+the release builds do.
 
 Add this line to `~/.bashrc`:
 
@@ -394,5 +439,7 @@ git push origin v0.2.0
 ```
 
 The release workflow runs the tests, builds static binaries for `x86_64`
-and `aarch64` Linux, and publishes them on a GitHub release with their
-SHA-256 sums. It stops if the tag does not match the version.
+and `aarch64` Linux, makes `.deb`, `.rpm` and pacman packages of them, and
+publishes it all on a GitHub release with SHA-256 sums. It stops if the tag
+does not match the version, or if a file in `packaging/` holds another
+version. Update the AUR and COPR after it, as `packaging/README.md` says.

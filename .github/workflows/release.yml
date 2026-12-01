@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag such as v0.2.0 to build static binaries and publish a GitHub
-# release with them. The tag must match `.version` in build.zig.zon.
+# Push a tag such as v0.2.0 to build static binaries and .deb, .rpm and
+# pacman packages, and publish a GitHub release with them. The tag must match
+# `.version` in build.zig.zon and the version in the packaging files.
 
 on:
   push:
@@ -30,11 +31,23 @@ jobs:
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
 
+      # The AUR and Fedora package files carry the version too, so a release
+      # cannot leave them behind.
       - name: Check the tag against the version
         run: |
           version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME does not match version $version in build.zig.zon" >&2
+            exit 1
+          fi
+          for file in packaging/aur/sual/PKGBUILD packaging/aur/sual-bin/PKGBUILD; do
+            if [ "$(sed -n 's/^pkgver=//p' "$file")" != "$version" ]; then
+              echo "pkgver in $file does not match version $version" >&2
+              exit 1
+            fi
+          done
+          if [ "$(sed -n 's/^Version: *//p' packaging/fedora/sual.spec)" != "$version" ]; then
+            echo "Version in packaging/fedora/sual.spec does not match version $version" >&2
             exit 1
           fi
 
@@ -45,19 +58,34 @@ jobs:
           python -m ziglang build
           python test/e2e.py
 
+      # nFPM turns the binaries into .deb, .rpm and pacman packages. go install
+      # checks the module against Go's checksum database.
+      - name: Install nFPM
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.0
+
       # sual does not link libc, so the binaries are static and run on any
-      # Linux of the same architecture.
+      # Linux of the same architecture. An explicit target builds for the
+      # baseline CPU, not the runner's.
       - name: Build
         run: |
-          mkdir -p dist
+          mkdir -p dist staging
+          version=${GITHUB_REF_NAME#v}
           for arch in x86_64 aarch64; do
-            python -m ziglang build -Dtarget=$arch-linux -Doptimize=safe --prefix "out-$arch"
+            python -m ziglang build -Dtarget=$arch-linux -Doptimize=safe -Dstrip --prefix "out-$arch"
             name="sual-$GITHUB_REF_NAME-$arch-linux"
             mkdir "$name"
             cp "out-$arch/bin/sual" README.md "$name/"
             tar -czf "dist/$name.tar.gz" "$name"
+
+            cp "out-$arch/bin/sual" staging/sual
+            case $arch in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; esac
+            for format in deb rpm archlinux; do
+              VERSION=$version ARCH=$goarch "$(go env GOPATH)/bin/nfpm" package \
+                -f packaging/nfpm.yaml -p $format -t dist/
+            done
           done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
