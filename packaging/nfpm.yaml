@@ -16,11 +16,11 @@ version: ${VERSION}
 release: 1
 section: utils
 priority: optional
-maintainer: Kadirhan08 <Kadirhan08@users.noreply.github.com>
+maintainer: Kadirhan Özdemir <Kadirhan08@users.noreply.github.com>
 description: Quick LLM help for terminal work, inside the terminal
-vendor: Kadirhan08
+vendor: Kadirhan Özdemir
 homepage: https://github.com/Kadirhan08/sual
-license: LicenseRef-TODO
+license: MIT
 
 recommends:
   - bash
@@ -34,3 +34,24 @@ contents:
     dst: /usr/share/doc/sual/README.md
     file_info:
       mode: 0644
+  # Arch and Fedora keep license texts here.
+  - src: LICENSE
+    dst: /usr/share/licenses/sual/LICENSE
+    type: license
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/sual/LICENSE
+    file_info:
+      mode: 0644
+    packager: archlinux
+  # Debian keeps it as the package's copyright file.
+  - src: LICENSE
+    dst: /usr/share/doc/sual/copyright
+    file_info:
+      mode: 0644
+    packager: deb
+
+archlinux:
+  packager: Kadirhan Özdemir <Kadirhan08@users.noreply.github.com>

@@ -93,7 +93,8 @@ has static binaries for `x86_64` and `aarch64` Linux, and the same packages.
 Unpack the `.tar.gz` for your architecture and put `sual` on your `PATH`,
 for example in `~/.local/bin`. The binary is static, so it runs on any Linux.
 
-The packages install `/usr/bin/sual` and nothing outside it but the README.
+The packages install `/usr/bin/sual`, and besides it only the README and
+the license.
 They do not change `~/.bashrc`; add the line below yourself.
 `packaging/README.md` says how the packages and repositories are made.
 
@@ -445,3 +446,7 @@ publishes it all on a GitHub release with SHA-256 sums. Then it signs the
 packages and updates the package repositories on GitHub Pages. It stops if
 the tag does not match the version. The signing key and Pages need setting
 up once, as `packaging/README.md` says.
+
+## License
+
+sual is under the [MIT License](LICENSE). Copyright (c) 2026 Kadirhan Özdemir.

@@ -17,8 +17,10 @@ The site's front page says how to add each one.
 | `repo/build.sh` | Signs the packages and builds the three repositories. |
 | `repo/index.html` | The site's front page. |
 
-The packages install `/usr/bin/sual` and `/usr/share/doc/sual/README.md`,
-and nothing else. The binary is static, so they depend on nothing but bash.
+The packages install `/usr/bin/sual`, `/usr/share/doc/sual/README.md` and
+the license, and nothing else. The license is `/usr/share/licenses/sual/LICENSE`
+in the pacman and RPM packages, and `/usr/share/doc/sual/copyright` in the
+Debian one, where each distribution expects it. The binary is static, so they depend on nothing but bash.
 None of them change `~/.bashrc`; the user adds the `eval` line.
 
 ## How a release reaches the repositories

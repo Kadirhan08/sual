@@ -69,7 +69,7 @@ jobs:
             python -m ziglang build -Dtarget=$arch-linux -Doptimize=safe -Dstrip --prefix "out-$arch"
             name="sual-$GITHUB_REF_NAME-$arch-linux"
             mkdir "$name"
-            cp "out-$arch/bin/sual" README.md "$name/"
+            cp "out-$arch/bin/sual" README.md LICENSE "$name/"
             tar -czf "dist/$name.tar.gz" "$name"
 
             cp "out-$arch/bin/sual" staging/sual
