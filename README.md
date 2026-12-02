@@ -44,7 +44,11 @@ $ du -ah . | sort -rh | head -n 20▌
 * **Secrets stay out.** Tokens, API keys and passwords in what sual sends
   are replaced with `[REDACTED]` first. See [What is sent](#what-is-sent).
 
-Linux and bash only. The model is Qwen 3.8 27B on Groq.
+Linux and bash only. The recommended model is Qwen 3.8 27B on Groq, and it
+is what the default config uses. It is not the only option: sual works with
+OpenAI, OpenRouter, Anthropic, Gemini, Mistral, DeepSeek, a local Ollama or
+LM Studio, and any other OpenAI-compatible endpoint. See
+[Providers and models](#providers-and-models).
 
 ## Install
 
@@ -161,41 +165,98 @@ proposed commands and prints a note that says why.
 
 ## API key and config
 
-sual needs a Groq API key. It reads the key from two places. The
-environment variable wins.
+The config file is `~/.config/sual/config`. If `XDG_CONFIG_HOME` is set,
+the file is `$XDG_CONFIG_HOME/sual/config`. When the file is missing, the
+first run of sual writes the default one there, private to you (mode
+`600`), and says so. It never changes a file that is there.
 
-1. The `GROQ_API_KEY` environment variable.
-2. The config file, `~/.config/sual/config`. If `XDG_CONFIG_HOME` is set,
-   the file is `$XDG_CONFIG_HOME/sual/config`.
+With the default config, sual needs a Groq API key. It reads the key from
+these places, and the first one set wins:
 
-The config file holds `key = value` lines. Every key is optional. These are
-the defaults:
+1. The `SUAL_API_KEY` environment variable, for any provider.
+2. The provider's own environment variable: `GROQ_API_KEY` for Groq.
+3. `api_key` in the config file.
+
+The config file holds `key = value` lines. Lines that start with `#` are
+comments. Every key is optional. This is the default file, without its
+comments:
 
 ```
-# api_key = gsk_...
+provider = groq
 model = qwen/qwen3.8-27b
 thinking = low
-pipe_lines = 200
-pipe_bytes = 32768
-answer_lines = 6
-base_url = https://api.groq.com/openai/v1
-context = on
+# api_key =
+# base_url = https://api.groq.com/openai/v1
+# context = on
+# answer_lines = 6
+# pipe_lines = 200
+# pipe_bytes = 32768
 ```
 
 | Key | Meaning |
 | --- | --- |
-| `api_key` | The Groq API key. |
-| `model` | The model ID. The model is a preview on Groq, so the ID may change. |
-| `thinking` | The thinking effort: `off`, `low`, `medium`, `high`, or `default`. Thinking is never shown. |
+| `provider` | Where requests go. See [Providers and models](#providers-and-models). The default is `groq`. |
+| `model` | The model ID, as the provider names it. Only `groq` has a default, `qwen/qwen3.8-27b`; it is a preview on Groq, so the ID may change. |
+| `thinking` | The thinking effort: `off`, `low`, `medium`, `high`, or `default`, which leaves it to the provider. Thinking is never shown. The default is `low` for Groq and `default` for the others. |
+| `api_key` | The API key. |
+| `base_url` | The OpenAI-compatible endpoint. Each provider has its own, so set it only to change it. |
+| `context` | `on` or `off`. Whether to tell the model about your session. See [What is sent](#what-is-sent). |
+| `answer_lines` | How many lines of the answer are shown before Ctrl+O. |
 | `pipe_lines` | Piped input keeps this many lines from the start and this many from the end. |
 | `pipe_bytes` | Piped input is cut to at most this many bytes, at least 1024. A line too long for it is cut, not dropped. |
-| `answer_lines` | How many lines of the answer are shown before Ctrl+O. |
-| `base_url` | The OpenAI-compatible endpoint. |
-| `context` | `on` or `off`. Whether to tell the model about your session. See [What is sent](#what-is-sent). |
 
-The key is sent only to `base_url`. The file holds a secret, so keep it
-private: `chmod 600 ~/.config/sual/config`. When the file holds the key and
-other users can read it, sual shows a warning in its box.
+The key is sent only to `base_url`. A provider's variable is read only for
+that provider: with `provider = openai`, `GROQ_API_KEY` is never sent. If
+you put the key in the file, keep the file private:
+`chmod 600 ~/.config/sual/config`. When the file holds the key and other
+users can read it, sual shows a warning in its box.
+
+### Providers and models
+
+**Qwen 3.8 27B on Groq is the recommended setup.** Groq serves it fast,
+which matters for a helper you call in the middle of your work, and it
+handles short answers and command proposals well. It is the setup sual is
+built around, and the one the default config uses.
+
+Any other model works too, as long as its provider serves an
+OpenAI-compatible chat completions endpoint with streaming. To propose
+commands, the model must support tool calls; without them, sual still
+answers. Set `provider` and `model`:
+
+```
+provider = openai
+model = gpt-5-mini
+```
+
+| `provider` | Endpoint | Key variable | `thinking` is sent as |
+| --- | --- | --- | --- |
+| `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `reasoning_effort`, with `reasoning_format: hidden` |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `reasoning_effort` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `reasoning: {effort, exclude: true}` |
+| `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` | not sent |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `reasoning_effort` |
+| `mistral` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | not sent |
+| `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | not sent |
+| `ollama` | `http://localhost:11434/v1` | none needed | `reasoning_effort` |
+| `lmstudio` | `http://localhost:1234/v1` | none needed | `reasoning_effort` |
+| `custom` | set `base_url` | none needed | `reasoning_effort` |
+
+Notes:
+
+* `custom` is for any other OpenAI-compatible server, such as vLLM,
+  llama.cpp's `llama-server`, Together or Fireworks. Set `base_url` to the
+  part before `/chat/completions`. A key, if the server wants one, goes in
+  `SUAL_API_KEY` or `api_key`.
+* `ollama`, `lmstudio` and `custom` send no `Authorization` header when no
+  key is set. With a key, they send it.
+* `thinking = off` sends the effort `none`. Not every model accepts every
+  effort, and a model that does not think may refuse the field altogether.
+  If the provider answers with an error about it, set `thinking = default`,
+  which sends nothing.
+* A model that writes its thinking into the answer inside `<think>` tags,
+  as some local models do, still shows only the answer.
+* `http://` endpoints are fine for a local server. Do not use one for a
+  remote server with a key: the key would cross the network in plain text.
 
 ## Usage
 
@@ -260,7 +321,7 @@ set `set -g set-clipboard on`.
 
 ## What is sent
 
-sual sends your question to `base_url`, with:
+sual sends your question to `base_url`, the provider's endpoint, with:
 
 * **Piped output**, cut as described under [Piping](#piping), and the
   command line that did the piping, when the hooks recorded it.
@@ -339,7 +400,7 @@ place.
   terminal rewraps its lines. A terminal that does not, such as xterm, may
   leave a line behind.
 * HTTP proxies are not supported. sual ignores `https_proxy` and connects
-  to Groq directly. Zig 0.17's HTTP client does not start TLS inside a
+  to the provider directly. Zig 0.17's HTTP client does not start TLS inside a
   proxy tunnel, so using the proxy would send the API key in plain text.
 
 ## Development
@@ -362,12 +423,14 @@ and limits, and secrets planted in random text must never survive.
 
 The end-to-end tests need `pip install pyte`. They start a real interactive
 bash in a pseudo-terminal, with a terminal emulator on the other side and a
-mock server in place of Groq. They press keys, then check the screen, the
+mock server in place of the provider. They press keys, then check the screen, the
 shell history, and the requests the server received. They cover the key
 binding, the typed form, pipes, follow-ups, errors, a stopped request,
 `SIGTERM`, the bottom of the screen, small screens, a resize, the session
 context and when it is left out, redaction of piped input and of the
-question, the byte limit, the config warning, `$?` for other prompt code,
+question, the byte limit, the config warning, writing the default config, other
+providers and their key variables, a local server without a key, `$?` for
+other prompt code,
 expanding and scrolling, and copying. They also cover a server that fails:
 an error status, an HTML page, a reply that is not an event stream, broken
 JSON, an error mid-stream, a connection lost mid-answer, a stream without
@@ -424,7 +487,7 @@ report in an artifact.
 | File | Contents |
 | --- | --- |
 | `src/main.zig` | Arguments, config loading, piped input, and how a pick is delivered. |
-| `src/config.zig` | The config file and its defaults. |
+| `src/config.zig` | The providers, the config file and its defaults. |
 | `src/trim.zig` | Cleaning and cutting piped input. |
 | `src/redact.zig` | Replacing secrets with `[REDACTED]`. |
 | `src/prompt.zig` | The system prompt and the first user message. |

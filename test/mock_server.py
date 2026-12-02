@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for Groq's chat completions endpoint, for the end-to-end tests.
+"""A stand-in for an OpenAI-compatible chat completions endpoint, such as Groq's, for the end-to-end tests.
 
 It streams a canned reply as server-sent events and logs every request body
 to a file, one JSON object per line.
@@ -25,6 +25,8 @@ each test. The scenarios:
   split             the normal reply, sent a few bytes at a time
   hang              the request is read, and nothing is ever sent
   hang_after_head   the response head is sent, and then nothing
+  keyless           a local server: a request must come without an API key,
+                    and is then answered as in normal
 """
 
 import json
@@ -39,6 +41,7 @@ LOG_PATH = None
 SCENARIOS = {
     "normal", "long", "slow", "ratelimit", "server_error", "bad_gateway", "not_sse",
     "bad_json", "stream_error", "drop", "no_done", "split", "hang", "hang_after_head", "empty",
+    "keyless",
 }
 
 state_lock = threading.Lock()
@@ -97,7 +100,12 @@ class Handler(BaseHTTPRequestHandler):
         with open(LOG_PATH, "a") as log:
             log.write(json.dumps(request) + "\n")
 
-        if self.headers.get("Authorization") != f"Bearer {GOOD_KEY}":
+        if current == "keyless":
+            if "Authorization" in self.headers:
+                self.send_json(401, {"error": {"message": "This server takes no API key"}})
+                return
+            current = "normal"
+        elif self.headers.get("Authorization") != f"Bearer {GOOD_KEY}":
             self.send_json(401, {"error": {
                 "message": "Invalid API Key", "type": "invalid_request_error", "code": "invalid_api_key"}})
             return

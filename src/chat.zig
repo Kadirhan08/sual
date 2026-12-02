@@ -1,5 +1,6 @@
-//! The chat client: an OpenAI-compatible chat completions request to Groq,
-//! streamed back as server-sent events.
+//! The chat client: an OpenAI-compatible chat completions request, streamed
+//! back as server-sent events. Groq, OpenAI, OpenRouter, local servers and
+//! the rest differ only in how a request asks for a thinking effort.
 //!
 //! The model has one tool, `propose_command`. A call to it is a proposal.
 //! Nothing in this file, or anywhere in sual, executes a proposal.
@@ -29,10 +30,23 @@ pub const Message = struct {
     tool_call_id: []const u8 = "",
 };
 
+/// How a request asks for a thinking effort.
+pub const ThinkingStyle = enum {
+    /// Groq: `reasoning_effort`, and `reasoning_format: hidden`.
+    groq,
+    /// OpenAI and most others: `reasoning_effort`.
+    reasoning_effort,
+    /// OpenRouter: `reasoning: {effort, exclude}`.
+    openrouter,
+    /// The provider takes no such field. Nothing is sent.
+    none,
+};
+
 pub const RequestOptions = struct {
     model: []const u8,
-    /// A value Groq accepts for `reasoning_effort`.
-    effort: []const u8,
+    /// `none`, `low`, `medium` or `high`. Null leaves it to the provider.
+    effort: ?[]const u8,
+    thinking_style: ThinkingStyle = .groq,
     /// Whether the model gets the proposal tool.
     with_tool: bool,
 };
@@ -52,11 +66,29 @@ pub fn writeRequest(w: *Io.Writer, options: RequestOptions, messages: []const Me
     try s.write(options.model);
     try s.objectField("stream");
     try s.write(true);
-    try s.objectField("reasoning_effort");
-    try s.write(options.effort);
-    // Thinking output is never shown, so ask Groq to leave it out.
-    try s.objectField("reasoning_format");
-    try s.write("hidden");
+    if (options.effort) |effort| switch (options.thinking_style) {
+        .groq => {
+            try s.objectField("reasoning_effort");
+            try s.write(effort);
+            // Thinking output is never shown, so ask Groq to leave it out.
+            try s.objectField("reasoning_format");
+            try s.write("hidden");
+        },
+        .reasoning_effort => {
+            try s.objectField("reasoning_effort");
+            try s.write(effort);
+        },
+        .openrouter => {
+            try s.objectField("reasoning");
+            try s.beginObject();
+            try s.objectField("effort");
+            try s.write(effort);
+            try s.objectField("exclude");
+            try s.write(true);
+            try s.endObject();
+        },
+        .none => {},
+    };
 
     try s.objectField("messages");
     try s.beginArray();
@@ -65,7 +97,13 @@ pub fn writeRequest(w: *Io.Writer, options: RequestOptions, messages: []const Me
         try s.objectField("role");
         try s.write(@tagName(m.role));
         try s.objectField("content");
-        try s.write(m.content);
+        // An assistant turn with only tool calls has no content. Some
+        // providers refuse an empty string there.
+        if (m.role == .assistant and m.tool_calls.len > 0 and m.content.len == 0) {
+            try s.write(null);
+        } else {
+            try s.write(m.content);
+        }
         if (m.role == .assistant and m.tool_calls.len > 0) {
             try s.objectField("tool_calls");
             try s.beginArray();
@@ -363,7 +401,8 @@ pub const Client = struct {
     io: Io,
     http: std.http.Client,
     url: []const u8,
-    authorization: []const u8,
+    /// Null when there is no API key: local servers need none.
+    authorization: ?[]const u8,
 
     pub const Error = error{
         /// The message is in `Reply.error_message`.
@@ -378,14 +417,14 @@ pub const Client = struct {
         gpa: Allocator,
         io: Io,
         base_url: []const u8,
-        api_key: []const u8,
+        api_key: ?[]const u8,
     ) !Client {
         const client: Client = .{
             .gpa = gpa,
             .io = io,
             .http = .{ .allocator = gpa, .io = io },
             .url = try std.fmt.allocPrint(arena, "{s}/chat/completions", .{base_url}),
-            .authorization = try std.fmt.allocPrint(arena, "Bearer {s}", .{api_key}),
+            .authorization = if (api_key) |key| try std.fmt.allocPrint(arena, "Bearer {s}", .{key}) else null,
         };
         // The proxy variables (https_proxy and the like) are left alone on
         // purpose. With an HTTP proxy, std.http.Client in Zig 0.17 opens a
@@ -462,7 +501,7 @@ pub const Client = struct {
             .keep_alive = false,
             .redirect_behavior = .unhandled,
             .headers = .{
-                .authorization = .{ .override = c.authorization },
+                .authorization = if (c.authorization) |a| .{ .override = a } else .omit,
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
                 .user_agent = .{ .override = "sual" },
@@ -626,6 +665,53 @@ test "request body without the tool" {
     });
     try testing.expect(std.mem.indexOf(u8, out.written(), "tools") == null);
     try testing.expect(std.mem.indexOf(u8, out.written(), tool_name) == null);
+}
+
+test "request body: how each provider is asked for a thinking effort" {
+    const Case = struct { style: ThinkingStyle, effort: ?[]const u8, json: []const u8 };
+    const cases = [_]Case{
+        .{ .style = .groq, .effort = "low", .json = "\"reasoning_effort\":\"low\",\"reasoning_format\":\"hidden\"," },
+        .{ .style = .reasoning_effort, .effort = "none", .json = "\"reasoning_effort\":\"none\"," },
+        .{ .style = .openrouter, .effort = "high", .json = "\"reasoning\":{\"effort\":\"high\",\"exclude\":true}," },
+    };
+    for (cases) |c| {
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try writeRequest(&out.writer, .{ .model = "m", .effort = c.effort, .thinking_style = c.style, .with_tool = false }, &.{
+            .{ .role = .user, .content = "q" },
+        });
+        try testing.expect(std.mem.indexOf(u8, out.written(), c.json) != null);
+    }
+    // No effort, or a provider without the field: nothing about thinking.
+    const omitted = [_]Case{
+        .{ .style = .groq, .effort = null, .json = "" },
+        .{ .style = .openrouter, .effort = null, .json = "" },
+        .{ .style = .none, .effort = "high", .json = "" },
+    };
+    for (omitted) |c| {
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try writeRequest(&out.writer, .{ .model = "m", .effort = c.effort, .thinking_style = c.style, .with_tool = false }, &.{
+            .{ .role = .user, .content = "q" },
+        });
+        try testing.expect(std.mem.indexOf(u8, out.written(), "reasoning") == null);
+    }
+}
+
+test "request body: an assistant turn with only tool calls has null content" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeRequest(&out.writer, .{ .model = "m", .effort = null, .with_tool = true }, &.{
+        .{ .role = .assistant, .content = "", .tool_calls = &.{.{ .id = "c1", .name = tool_name, .arguments = "{}" }} },
+        .{ .role = .assistant, .content = "text", .tool_calls = &.{.{ .id = "c2", .name = tool_name, .arguments = "{}" }} },
+        .{ .role = .assistant, .content = "" },
+    });
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try testing.expect(msgs[0].object.get("content").? == .null);
+    try testing.expectEqualStrings("text", msgs[1].object.get("content").?.string);
+    try testing.expectEqualStrings("", msgs[2].object.get("content").?.string);
 }
 
 test "stream with text and two proposals" {
