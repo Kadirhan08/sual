@@ -46,8 +46,11 @@ const usage =
     \\
     \\  eval "$(sual init bash)"
     \\
-    \\The API key is read from GROQ_API_KEY, or from `api_key = ...` in
-    \\~/.config/sual/config. The environment variable wins.
+    \\Settings are in ~/.config/sual/config, written with the defaults on the
+    \\first run: Qwen 3.8 27B on Groq. Set `provider` and `model` there to use
+    \\another provider or model. The API key is read from the provider's
+    \\variable (GROQ_API_KEY for Groq), or from `api_key = ...` in the file.
+    \\The environment variable wins.
     \\
 ;
 
@@ -161,13 +164,15 @@ fn isTty(fd: posix.fd_t) bool {
 }
 
 /// Loads the config file, then the environment on top of it. `warning` is
-/// set when the file holds the API key and other users can read it.
+/// set when the file holds the API key and other users can read it. When
+/// there is no file, the default one is written, and `created` is set.
 fn loadConfig(
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     path: ?[]const u8,
     warning: *?[]const u8,
+    created: *bool,
 ) !config_mod.Config {
     var config: config_mod.Config = .{};
     if (path) |p| {
@@ -193,15 +198,37 @@ fn loadConfig(
                 } else |_| {}
             }
         } else |err| switch (err) {
-            error.FileNotFound => {},
+            error.FileNotFound => created.* = writeDefaultConfig(io, p),
             else => {
                 _ = fail(arena, "cannot read {s}: {s}", .{ p, @errorName(err) });
                 return error.Reported;
             },
         }
     }
-    config_mod.applyEnv(&config, env);
+    var message: []const u8 = "";
+    config_mod.resolve(arena, &config, env, &message) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidConfig => {
+            _ = fail(arena, "{s}: {s}", .{ path orelse "config", message });
+            return error.Reported;
+        },
+    };
     return config;
+}
+
+/// Writes the default config file, and its directory if needed. The file
+/// is private, since the user may put the API key in it. Returns whether
+/// the file was written. A failure is not an error: the defaults apply.
+fn writeDefaultConfig(io: Io, path: []const u8) bool {
+    const dir = std.fs.path.dirname(path) orelse return false;
+    _ = Io.Dir.cwd().createDirPathStatus(io, dir, .fromMode(0o700)) catch return false;
+    Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = config_mod.default_file,
+        // Never overwrite a file that appeared in the meantime.
+        .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) },
+    }) catch return false;
+    return true;
 }
 
 /// Reads all of stdin through the trimmer. The text is copied into `arena`.
@@ -541,17 +568,22 @@ pub fn main(init: std.process.Init) !u8 {
 
     const config_path = try config_mod.filePath(arena, env);
     var config_warning: ?[]const u8 = null;
-    const config = loadConfig(arena, io, env, config_path, &config_warning) catch |err| switch (err) {
+    var config_created = false;
+    const config = loadConfig(arena, io, env, config_path, &config_warning, &config_created) catch |err| switch (err) {
         error.Reported => return 1,
         else => |e| return e,
     };
     // The path comes from the environment, so it is cleaned for display.
     if (config_warning) |w| try notices.append(arena, try text.sanitize(arena, w, false));
-    const api_key = config.api_key orelse return fail(
-        arena,
-        "no API key. Set the {s} environment variable, or add `api_key = ...` to {s}",
-        .{ config_mod.api_key_env, config_path orelse "~/.config/sual/config" },
-    );
+    if (config_created) {
+        const note = try std.fmt.allocPrint(arena, "wrote the default config to {s}", .{config_path.?});
+        try notices.append(arena, try text.sanitize(arena, note, false));
+    }
+    if (config.api_key == null and config.provider.needs_key) {
+        // The first run of all usually ends here: say where the file is.
+        if (config_created) _ = fail(arena, "{s}", .{notices.items[notices.items.len - 1]});
+        return fail(arena, "{s}", .{try config_mod.missingKeyHint(arena, config.provider, config_path orelse "~/.config/sual/config")});
+    }
 
     // Anything on stdin that is not a terminal is output to show the model.
     const piped: ?prompt.Piped = if (isTty(0)) null else try readPiped(arena, init.gpa, config.pipe_lines, config.pipe_bytes);
@@ -592,7 +624,7 @@ pub fn main(init: std.process.Init) !u8 {
         .last_status = if (rec.previous != null) rec.status else null,
     } else null;
 
-    var client: chat.Client = try .init(arena, init.gpa, io, config.base_url, api_key);
+    var client: chat.Client = try .init(arena, init.gpa, io, config.base_url, config.api_key);
     defer client.deinit();
 
     var tty = tty_mod.Tty.open() catch {
@@ -605,19 +637,11 @@ pub fn main(init: std.process.Init) !u8 {
         if (redacted > 0) try notices.append(arena, try ui_mod.redactedNotice(arena, redacted));
         for (notices.items) |notice| _ = fail(arena, "{s}", .{notice});
         const first = try prompt.firstUserMessage(arena, question, piped, command_line);
-        return runPlain(arena, &client, .{
-            .model = config.model,
-            .effort = config.thinking.effort(),
-            .with_tool = false,
-        }, try prompt.system(arena, false, context), first);
+        return runPlain(arena, &client, config.requestOptions(false), try prompt.system(arena, false, context), first);
     };
     defer tty.close();
 
-    var session: session_mod.Session = try .init(arena, io, client.transport(), .{
-        .model = config.model,
-        .effort = config.thinking.effort(),
-        .with_tool = can_propose,
-    }, try prompt.system(arena, can_propose, context));
+    var session: session_mod.Session = try .init(arena, io, client.transport(), config.requestOptions(can_propose), try prompt.system(arena, can_propose, context));
     session.piped = piped;
     session.redacted = redacted;
     session.command_line = command_line;
@@ -808,12 +832,13 @@ test "loadConfig: the file, the permission warning, and the environment" {
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "api_key = from_file\nmodel = m2\n" });
     const path = try tmp.dir.realPathFileAlloc(io, "config", arena);
     var env: std.process.Environ.Map = .init(arena);
+    var created = false;
 
     // Readable by the group or others: a warning that names the fix.
     for ([_]linux.mode_t{ 0o644, 0o640, 0o604 }) |mode| {
         try testing.expectEqual(@as(usize, 0), linux.chmod(path, mode));
         var warning: ?[]const u8 = null;
-        const config = try loadConfig(arena, io, &env, path, &warning);
+        const config = try loadConfig(arena, io, &env, path, &warning, &created);
         try testing.expectEqualStrings("from_file", config.api_key.?);
         try testing.expectEqualStrings("m2", config.model);
         try testing.expect(std.mem.indexOf(u8, warning.?, "chmod 600") != null);
@@ -822,7 +847,7 @@ test "loadConfig: the file, the permission warning, and the environment" {
     for ([_]linux.mode_t{ 0o600, 0o620, 0o400 }) |mode| {
         try testing.expectEqual(@as(usize, 0), linux.chmod(path, mode));
         var warning: ?[]const u8 = null;
-        _ = try loadConfig(arena, io, &env, path, &warning);
+        _ = try loadConfig(arena, io, &env, path, &warning, &created);
         try testing.expect(warning == null);
     }
 
@@ -832,19 +857,34 @@ test "loadConfig: the file, the permission warning, and the environment" {
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "model = m3\n" });
     try testing.expectEqual(@as(usize, 0), linux.chmod(path, 0o644));
     var warning: ?[]const u8 = null;
-    var config = try loadConfig(arena, io, &env, path, &warning);
+    var config = try loadConfig(arena, io, &env, path, &warning, &created);
     try testing.expect(warning == null and config.api_key == null);
 
     // The environment wins over the file.
     try env.put("GROQ_API_KEY", "from_env");
-    config = try loadConfig(arena, io, &env, path, &warning);
+    config = try loadConfig(arena, io, &env, path, &warning, &created);
     try testing.expectEqualStrings("from_env", config.api_key.?);
     try testing.expectEqualStrings("m3", config.model);
 
-    // A missing file means the defaults.
-    const missing = try std.fmt.allocPrint(arena, "{s}.missing", .{path});
-    config = try loadConfig(arena, io, &env, missing, &warning);
+    try testing.expect(!created);
+
+    // A missing file means the defaults, and the default file is written,
+    // private, with its directory.
+    const missing = try std.fmt.allocPrint(arena, "{s}.d/sual/config", .{path});
+    config = try loadConfig(arena, io, &env, missing, &warning, &created);
     try testing.expectEqualStrings("qwen/qwen3.8-27b", config.model);
+    try testing.expectEqualStrings("groq", config.provider.name);
+    try testing.expect(created);
+    const written = try Io.Dir.cwd().readFileAlloc(io, missing, arena, .limited(64 * 1024));
+    try testing.expectEqualStrings(config_mod.default_file, written);
+    const stat = try Io.Dir.cwd().statFile(io, missing, .{});
+    try testing.expectEqual(@as(linux.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+
+    // The next call reads it, and writes nothing.
+    created = false;
+    config = try loadConfig(arena, io, &env, missing, &warning, &created);
+    try testing.expect(!created);
+    try testing.expectEqualStrings("low", config.thinking.effort().?);
 }
 
 test "currentDir writes the home directory as ~" {

@@ -3,8 +3,8 @@
 
 Each test starts a real interactive bash in a pseudo-terminal, with a
 terminal emulator (pyte) on the other side, and a mock server in place of
-Groq. The tests then press keys and look at the screen, the shell history,
-and the requests the server received.
+the provider. The tests then press keys and look at the screen, the shell
+history, and the requests the server received.
 
 The tmux tests do the same inside tmux. Each one starts a tmux server of
 its own, sends keys to a pane, and reads the pane back. They are skipped
@@ -684,9 +684,12 @@ def test_bad_api_key(ctx):
 def test_missing_api_key(ctx):
     """A missing key names the file and the environment variable."""
     term = ctx.terminal()
-    os.remove(os.path.join(term.home, ".config", "sual", "config"))
+    path = os.path.join(term.home, ".config", "sual", "config")
+    os.remove(path)
     term.run("sual hello")
+    check("no API key for groq" in term.text(), f"no error:\n{term.text()}")
     check("GROQ_API_KEY" in term.text(), f"the variable is not named:\n{term.text()}")
+    check(os.path.exists(path), "the default config was not written")
     check(".config/sual/config" in term.text().replace("\n", ""), "the file is not named")
     term.run("clear")
     term.send(CTRL_G)
@@ -1133,7 +1136,7 @@ def test_private_key_on_one_line(ctx):
 # --- Without a terminal, and the command line ----------------------------------
 
 
-def sual_without_terminal(ctx, *args, stdin=b"", config=None, home=None):
+def sual_without_terminal(ctx, *args, stdin=b"", config=None, home=None, env=None):
     """Runs sual with no controlling terminal, as from a script or cron. The
     answer goes to stdout."""
     if home is None:
@@ -1146,12 +1149,80 @@ def sual_without_terminal(ctx, *args, stdin=b"", config=None, home=None):
         write_config(os.path.join(home, ".config", "sual", "config"), config)
     return subprocess.run(
         [os.path.join(BIN_DIR, "sual"), *args],
-        env={"HOME": home, "PATH": "/usr/bin:/bin"},
+        env={"HOME": home, "PATH": "/usr/bin:/bin", **(env or {})},
         input=stdin,
         capture_output=True,
         start_new_session=True,  # No controlling terminal.
         timeout=30,
     )
+
+
+def test_default_config_written(ctx):
+    """With no config file, the first run writes the default one, private."""
+    home = tempfile.mkdtemp(prefix="sual-e2e-")
+    ctx.homes.append(home)
+    result = sual_without_terminal(ctx, "hello", config=False, home=home)
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"no API key for groq" in result.stderr, f"stderr: {result.stderr!r}")
+    path = os.path.join(home, ".config", "sual", "config")
+    check(os.stat(path).st_mode & 0o777 == 0o600, f"mode {oct(os.stat(path).st_mode)}")
+    check(os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700, "the directory is not private")
+    with open(path) as f:
+        text = f.read()
+    check("provider = groq\n" in text and "model = qwen/qwen3.8-27b\n" in text, f"config:\n{text}")
+    check(b"wrote the default config to " + path.encode() in result.stderr, f"stderr: {result.stderr!r}")
+
+    # XDG_CONFIG_HOME moves it.
+    xdg = os.path.join(home, "xdg")
+    sual_without_terminal(ctx, "hello", config=False, home=home, env={"XDG_CONFIG_HOME": xdg})
+    path = os.path.join(xdg, "sual", "config")
+    check(os.path.exists(path), "the config was not written under XDG_CONFIG_HOME")
+
+    # A file that is there is left alone.
+    write_config(path, "model = mine\n")
+    result = sual_without_terminal(ctx, "hello", config=False, home=home, env={"XDG_CONFIG_HOME": xdg})
+    check(b"wrote" not in result.stderr, f"stderr: {result.stderr!r}")
+    with open(path) as f:
+        check(f.read() == "model = mine\n", "the config was overwritten")
+
+
+def test_other_provider(ctx):
+    """Another provider reads its own key variable, and its own thinking default."""
+    config = f"provider = openai\nmodel = gpt-test\nbase_url = http://127.0.0.1:{ctx.port}/v1\n"
+    result = sual_without_terminal(ctx, "hello", config=config, env={"GROQ_API_KEY": "good-key"})
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"no API key for openai. Set the OPENAI_API_KEY" in result.stderr, f"stderr: {result.stderr!r}")
+
+    ctx.clear_requests()
+    result = sual_without_terminal(ctx, "hello", config=config, env={"OPENAI_API_KEY": "good-key", "GROQ_API_KEY": "wrong"})
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    check(result.stdout.decode().startswith("Mock answer 1"), f"stdout: {result.stdout!r}")
+    request = ctx.requests()[-1]
+    check(request["model"] == "gpt-test", f"model: {request['model']!r}")
+    check("reasoning_effort" not in request and "reasoning_format" not in request, f"request: {request!r}")
+
+    # OpenRouter asks for thinking in its own way.
+    ctx.clear_requests()
+    config = f"provider = openrouter\nmodel = x/y\nthinking = high\napi_key = good-key\nbase_url = http://127.0.0.1:{ctx.port}/v1\n"
+    result = sual_without_terminal(ctx, "hello", config=config)
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    request = ctx.requests()[-1]
+    check(request["reasoning"] == {"effort": "high", "exclude": True}, f"request: {request!r}")
+    check("reasoning_effort" not in request, f"request: {request!r}")
+
+
+def test_local_provider_without_key(ctx):
+    """A local server needs no API key, and gets no Authorization header."""
+    ctx.scenario("keyless")
+    config = f"provider = ollama\nmodel = qwen3\nbase_url = http://127.0.0.1:{ctx.port}/v1\n"
+    result = sual_without_terminal(ctx, "hello", config=config)
+    check(result.returncode == 0, f"exit status {result.returncode}: {result.stderr!r}")
+    check(result.stdout.decode().startswith("Mock answer 1"), f"stdout: {result.stdout!r}")
+
+    # custom needs a base_url.
+    result = sual_without_terminal(ctx, "hello", config="provider = custom\nmodel = m\n")
+    check(result.returncode == 1, f"exit status {result.returncode}")
+    check(b"set `base_url` for provider custom" in result.stderr, f"stderr: {result.stderr!r}")
 
 
 def test_no_terminal_answer(ctx):
