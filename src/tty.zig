@@ -184,7 +184,10 @@ pub const Tty = struct {
                     // nothing comes, a lone ESC is the Escape key.
                     if (t.waitInput(40) and t.fill()) continue;
                     const lone_escape = t.pending[0] == 0x1b and t.pending_len == 1;
-                    t.consume(1);
+                    // An escape sequence that never finished is dropped
+                    // whole, so its bytes do not come back as typed keys.
+                    const dropped = if (t.pending[0] == 0x1b) t.pending_len else 1;
+                    t.consume(dropped);
                     return if (lone_escape) .escape else .unknown;
                 },
             }
@@ -426,4 +429,14 @@ test "every control key" {
     try expectKey(.end, 3, "\x1bOF");
     try expectKey(.home, 4, "\x1b[1~");
     try expectKey(.end, 4, "\x1b[8~");
+}
+
+test "an aborted escape sequence is not typed as characters" {
+    var t: Tty = .{ .fd = -1, .original = undefined };
+    t.pending_len = 2;
+    @memcpy(t.pending[0..2], "\x1b[");
+    const first = t.readKey(0);
+    try testing.expect(first != null);
+    try testing.expect(first.? == .unknown);
+    try testing.expectEqual(@as(usize, 0), t.pending_len);
 }
